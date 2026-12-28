@@ -26,18 +26,22 @@ uv run bash migrate.sh upgrade       # 升级数据库
 
 # 前端本地开发
 cd frontend
-pnpm dev                          # :18001
+pnpm dev                          # :25173（读取 vite.config.ts）
 pnpm build                        # vue-tsc + vite build
 pnpm lint                         # eslint --fix
 
-# Docker 生产
-docker compose up -d --build          # 构建+启动（有代码/依赖变更时）
-docker compose up -d                  # 复用已命名镜像启动（无变更时）
-docker compose restart backend        # 改 .env 后重启
+# Docker 生产（静态前端仅绑定宿主机回环 10080，由宿主机 Caddy 对外）
+docker compose -f docker-compose.yml up -d --build          # 构建+启动（有代码/依赖变更时）
+docker compose -f docker-compose.yml up -d                  # 复用已命名镜像启动（无变更时）
+docker compose -f docker-compose.yml restart backend        # 改 .env 后重启
 
-# Docker 开发（挂载源码 + 热重载，改代码免重建）
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build  # 首次/依赖变更
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d          # 直接启动
+# Docker 开发/测试（与生产共存；共用 db/network/.env/backend-data，只新增 dev 容器 + 源码挂载 + 热重载）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build backend-dev frontend-dev  # 首次/依赖变更
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d backend-dev frontend-dev          # 直接启动
+# 前端：宿主机回环 25173 -> dev 容器 25173（Vite HMR）；后端：28000 -> dev 容器 28000（--reload）
+# 测试共享真实生产数据库，可能修改生产数据；dev 后端 SCHEDULER_ENABLED=false。
+# 只停测试：docker compose -f docker-compose.yml -f docker-compose.dev.yml stop frontend-dev backend-dev
+# 不要用 down：会连生产一起停掉。
 ```
 
 ## 目录结构速查

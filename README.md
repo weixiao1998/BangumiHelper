@@ -22,27 +22,34 @@
 
 ## 🚀 快速开始
 
-### Docker 开发（推荐）
+### Docker 开发/测试（推荐，热重载）
 
-无需本地安装 Python / Node 环境，一条命令启动带热重载的开发环境。
+开发/测试与生产共用 MySQL、Docker 网络、backend-data 卷和 `.env`，但在同一个 Compose 项目里运行独立的 `frontend-dev` / `backend-dev` 容器；不需要独立数据库或网络，也不会替换生产容器。
 
 ```bash
-# 1. 克隆项目
+# 1. 克隆项目并进入目录
 git clone <repository-url>
 cd BangumiHelper
 
-# 2. 配置环境变量
+# 2. 准备生产环境变量（开发栈复用其中的数据库连接和 SECRET_KEY；首次部署前设置 SECRET_KEY）
 cp .env.example .env
-# 编辑 .env 文件，设置 SECRET_KEY
 
-# 3. 启动开发环境（首次或依赖变更时加 --build）
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+# 3. 启动生产（宿主机 Caddy 反代 127.0.0.1:10080）
+docker compose -f docker-compose.yml up -d --build
 
-# 4. 访问开发服务（改代码自动热重载）
-# http://localhost:18001
+# 4. 首次或依赖变更：在已有生产项目旁构建并启动测试服务
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build frontend-dev backend-dev
+
+# 5. 以后启动测试服务（改源码自动热重载，无需重建镜像）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d frontend-dev backend-dev
 ```
 
-> 生产部署：`docker compose up -d --build`，访问 `http://localhost:8001`，详见 [部署文档](documents/deployment.md)。
+- 测试前端（Vite HMR）：宿主机和测试容器内统一使用端口 `25173`，宿主机仅监听 `127.0.0.1:25173`。在远程服务器上先建立 SSH 隧道 `ssh -L 25173:127.0.0.1:25173 hk99_debian`，再打开 `http://localhost:25173`。
+- 测试后端（uvicorn `--reload`）：宿主机和测试容器内统一使用端口 `28000`，宿主机仅监听 `127.0.0.1:28000`；可经隧道打开 `http://localhost:28000/docs` 调试，前端开发页面通过 `backend-dev:28000` 容器网络代理。
+- 测试共享**真实生产库和 backend-data 卷**，测试操作会直接改生产数据，请避免破坏性操作；测试后端设置了 `SCHEDULER_ENABLED=false`，不会重复执行生产后端的定时抓取任务。
+- 只停止测试服务：`docker compose -f docker-compose.yml -f docker-compose.dev.yml stop frontend-dev backend-dev`。不要用 `down`，它会停掉整个项目，包括生产。依赖变化时才需要重建，见 [开发文档](documents/development.md#docker-开发测试模式)。
+
+> 生产部署：`docker compose -f docker-compose.yml up -d --build`。生产前端只绑定宿主机回环 `127.0.0.1:10080`（容器内端口 `80`），由宿主机 Caddy 对外提供 HTTPS，详见 [部署文档](documents/deployment.md)。
 
 ### 本地开发（无 Docker）
 
@@ -127,7 +134,7 @@ BangumiHelper/
 │   ├── Dockerfile
 │   └── package.json
 ├── docker-compose.yml      # Docker 编排（生产）
-├── docker-compose.dev.yml  # Docker 编排（开发，热重载）
+├── docker-compose.dev.yml  # Docker 附加编排（开发/测试容器，热重载，共用同一网络和数据库）
 ├── .env.example            # 环境变量示例
 └── README.md
 ```

@@ -175,6 +175,10 @@ async def refresh_episodes(max_bangumi: int | None = None):
 async def start_scheduler():
     global scheduler
 
+    if not settings.SCHEDULER_ENABLED:
+        logger.info("[Scheduler] Disabled by configuration")
+        return
+
     if scheduler is not None:
         logger.warning("[Scheduler] Scheduler already running")
         return

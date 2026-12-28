@@ -1,25 +1,49 @@
 # 开发指南
 
-## Docker 开发模式
+## Docker 开发/测试模式
 
-项目提供 `docker-compose.dev.yml` 开发覆盖文件，挂载源码并启用热重载，改代码无需重建镜像。
+`docker-compose.dev.yml` **只新增** `frontend-dev`、`backend-dev` 两个开发服务，不改写生产服务；它与生产共用同一个 Compose 项目、`bangumi-network`、MySQL 服务/数据库、`backend-data` 卷和 `.env`，不创建独立数据库或网络。
 
 ```bash
-# 首次或依赖变更时构建一次
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+# 当前目录：/root/BangumiHelper
+# 生产照常运行（不要停）
+docker compose -f docker-compose.yml up -d --build
 
-# 之后启动（改代码无需任何命令，热重载自动生效）
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+# 首次或依赖变更时：构建一次开发镜像并启动测试容器
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build backend-dev frontend-dev
+
+# 之后再次启动测试容器（改源码无需任何重建命令，热重载自动生效）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d backend-dev frontend-dev
+
+# 实时看测试日志
+docker compose -f docker-compose.yml -f docker-compose.dev.yml logs -f frontend-dev backend-dev
+
+# 只停测试容器（生产容器保持运行）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml stop frontend-dev backend-dev
 ```
 
-- 后端：挂载 `backend/app`，uvicorn `--reload` 自动重载
-- 前端：挂载 `frontend`，Vite HMR 热更新，访问 `http://localhost:18001`
-- 前端 API 代理通过 `API_PROXY_TARGET=http://backend:8000` 指向容器网络内的后端
-- 依赖变更（`pyproject.toml` / `pnpm-lock.yaml`）需重新 `--build`
+### 端口约定（都在宿主机回环 127.0.0.1，公网不可达）
 
-> 生产部署使用 `docker compose up -d --build`（不加载 dev 文件），见 [deployment.md](deployment.md)。
+| 服务 | 宿主机端口 | 容器内端口 | 用途 |
+|---|---:|---:|---|
+| 生产前端 `frontend` | `10080` | `80`（Caddy 静态文件 + `/api` 代理） | 宿主机 Caddy 的 `reverse_proxy 127.0.0.1:10080` 指向这里 |
+| 测试前端 `frontend-dev` | `25173` | `25173`（Vite dev server + HMR） | 浏览器访问测试页面；Caddy 不指向它 |
+| 测试后端 `backend-dev` | `28000` | `28000`（uvicorn `--reload`） | 直接调试 API / `/docs`；前端请求经容器网络转发 |
+| 生产数据库 `db` | `13306` | `3306` | 仅管理调试用，不要暴露公网 |
+
+- 后端开发容器挂载 `backend/app`、`migrations`、`alembic.ini`、`migrate.sh`，`uvicorn --reload` 自动重载。
+- 前端开发容器挂载 `frontend`，Vite HMR 自动更新；其依赖在命名卷 `frontend-dev-node-modules` 中，与生产静态镜像无关。
+- 前端 API 代理通过 `API_PROXY_TARGET=http://backend-dev:28000` 指向测试后端；测试前端通过共享的 `bangumi-network` 访问测试后端。
+- **测试后端共享生产 MySQL 和 backend-data 卷**，测试请求会直接修改生产数据；不要在生产流量高峰做破坏性测试。测试容器设置了 `SCHEDULER_ENABLED=false`，避免第二个后端重复执行定时抓取；生产容器默认仍启用。
+- 依赖变更（`backend/pyproject.toml`、`backend/uv.lock`、`frontend/package.json`、`frontend/pnpm-lock.yaml`）才需要重新 `up -d --build backend-dev frontend-dev`；只改源码不需要重建镜像。
+- 远程服务器访问测试页面：在本机建立 `ssh -L 25173:127.0.0.1:25173 -L 28000:127.0.0.1:28000 hk99_debian`，浏览器打开 `http://localhost:25173`，API 文档 `http://localhost:28000/docs`。
+- 只删测试容器可执行 `docker compose -f docker-compose.yml -f docker-compose.dev.yml rm -sf frontend-dev backend-dev`；不要执行不带服务名的 `down`，否则生产也会停。测试依赖卷可单独 `docker volume rm bangumihelper_frontend-dev-node-modules` 后重建。
+
+> 生产部署只使用 `docker compose -f docker-compose.yml ...`，见 [deployment.md](deployment.md)。
 
 ## 本地开发（无 Docker）
+
+> 端口说明：下面是在开发工作站直接运行时使用的端口（FastAPI 18000、Vite 25173，后者来自 `vite.config.ts`）；它们不是服务器上 Docker 栈的宿主机映射。服务器上的 Docker 测试入口是 25173（前端）和 28000（后端），生产入口只有 Caddy 公网 80/443 -> 宿主机回环 10080。
 
 适用于 IDE 断点调试、需要原生运行环境的场景。需自行安装 Python 3.14、Node.js **26**（当前 LTS，见仓库根 `.nvmrc`，`nvm use` 即可）、pnpm（版本跟随 `frontend/package.json` 的 `packageManager`，当前 12.18.0）。
 
@@ -57,7 +81,7 @@ npm install -g pnpm@12.18.0
 # 安装依赖
 pnpm install
 
-# 启动开发服务器（:18001，代理 /api 到 http://localhost:18000）
+# 启动开发服务器（:25173，代理 /api 到 http://localhost:18000）
 pnpm dev
 ```
 

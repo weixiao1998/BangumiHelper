@@ -1,34 +1,83 @@
-# Development override: mount source code and enable hot-reload.
-# Code changes take effect immediately without rebuilding images.
+# Development/test services: hot reload without rebuilding production images.
 #
-# Usage:
-#   First run / dependency change:  docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
-#   Start (no rebuild needed):      docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
-#   Logs:                           docker compose -f docker-compose.yml -f docker-compose.dev.yml logs -f
-#   Stop:                           docker compose -f docker-compose.yml -f docker-compose.dev.yml down
+# Usage with the production project definition:
+#   Add or rebuild dev services while production keeps running:
+#     docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build backend-dev frontend-dev
+#   Start again (source edits hot-reload; no rebuild needed):
+#     docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d backend-dev frontend-dev
+#   Logs:
+#     docker compose -f docker-compose.yml -f docker-compose.dev.yml logs -f frontend-dev backend-dev
+#   Stop only the dev services (does NOT stop production):
+#     docker compose -f docker-compose.yml -f docker-compose.dev.yml stop frontend-dev backend-dev
 #
-# Frontend dev server: http://localhost:18002 (Vite HMR)
-# Backend reloads automatically on ./backend/app changes.
+# This file only ADDS two dev services to the existing project. It does not
+# override production's frontend/backend/db. Both dev services use the existing
+# bangumi-network, the existing MySQL service/database, the existing backend
+# data volume and the production .env. There is no separate DB or network.
+#
+# Host loopback ports (not reachable from the internet):
+#   127.0.0.1:25173 -> frontend-dev:25173   Vite HMR browser entry (use an SSH tunnel)
+#   127.0.0.1:28000 -> backend-dev:28000     FastAPI docs / direct API debugging
+#
+# Production's 127.0.0.1:10080 belongs only to docker-compose.yml (static Caddy).
+#
+# WARNING: the dev backend shares the real production database and data volume.
+# Requests made while testing can create/update/delete real data. The dev
+# backend sets SCHEDULER_ENABLED=false so it does not run duplicate scheduled
+# refresh jobs alongside the production backend.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
-  backend:
+  backend-dev:
+    image: bangumi-helper-backend:dev
+    build: ./backend
+    container_name: bangumi-helper-backend-dev
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SCHEDULER_ENABLED: "false"
     volumes:
+      - ./.env:/app/.env:ro
       - ./backend/app:/app/app
       - ./backend/migrations:/app/migrations
       - ./backend/alembic.ini:/app/alembic.ini
       - ./backend/migrate.sh:/app/migrate.sh
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+      - backend-data:/app/data
+    ports:
+      - "127.0.0.1:28000:28000"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "28000", "--reload"]
+    networks:
+      - bangumi-network
+    logging: *logging
 
-  frontend:
+  frontend-dev:
     image: bangumi-helper-frontend:dev
     build:
       context: ./frontend
       target: deps
+    container_name: bangumi-helper-frontend-dev
+    restart: "no"
     command: ["pnpm", "dev", "--host", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:25173:25173"
     volumes:
       - ./frontend:/app
-      - /app/node_modules
+      - frontend-dev-node-modules:/app/node_modules
     environment:
-      - API_PROXY_TARGET=http://backend:8000
-      - VITE_ALLOWED_HOSTS=${VITE_ALLOWED_HOSTS:-}
-    ports:
-      - "127.0.0.1:18002:18001"
+      API_PROXY_TARGET: http://backend-dev:28000
+      VITE_ALLOWED_HOSTS: ${DEV_ALLOWED_HOSTS:-localhost,127.0.0.1}
+    depends_on:
+      - backend-dev
+    networks:
+      - bangumi-network
+    logging: *logging
+
+volumes:
+  frontend-dev-node-modules:

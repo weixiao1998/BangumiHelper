@@ -31,6 +31,7 @@ class Settings(BaseSettings):
 
     DATA_DIR: str = "./data"
 
+    SCHEDULER_ENABLED: bool = True
     CALENDAR_REFRESH_INTERVAL: int = 1
     EPISODE_REFRESH_INTERVAL: int = 1
 

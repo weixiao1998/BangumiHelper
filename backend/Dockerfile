@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 
 # ---- Builder: create virtualenv with dependencies ----
 FROM python:3.14-slim AS builder
@@ -14,7 +13,8 @@ RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debia
     && rm -rf /var/lib/apt/lists/*
 
 # Aliyun PyPI mirror for faster downloads in China
-ENV UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ENV UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+    UV_HTTP_TIMEOUT=300
 
 # Install dependencies only (cached unless pyproject/lock change)
 COPY pyproject.toml uv.lock README.md ./
