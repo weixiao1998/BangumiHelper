@@ -364,24 +364,19 @@ class RegistrationConfigResponse(BaseModel):
 # 运行时系统配置（内部使用，含全部字段与默认值）
 class SystemSettings(BaseModel):
     mikan_url: str = "https://mikanani.me"
-    mikan_username: str = ""
-    mikan_password: str = ""
     proxy: str = ""
     registration_mode: str = "open"
 
 
-# 管理员查询返回（不含密码）
+# 管理员查询返回（仅暴露仍支持的运行时配置）
 class SystemSettingsResponse(BaseModel):
     mikan_url: str
-    mikan_username: str
     proxy: str
     registration_mode: str
 
 
-# 管理员更新（全部可选；password 留空表示不修改）
+# 管理员更新（全部可选）
 class SystemSettingsUpdate(BaseModel):
     mikan_url: str | None = None
-    mikan_username: str | None = None
-    mikan_password: str | None = None
     proxy: str | None = None
     registration_mode: str | None = None

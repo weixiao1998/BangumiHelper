@@ -58,12 +58,6 @@
             <el-form-item label="蜜柑计划地址">
               <el-input v-model="systemForm.mikan_url" placeholder="https://mikanani.me" />
             </el-form-item>
-            <el-form-item label="蜜柑账号">
-              <el-input v-model="systemForm.mikan_username" placeholder="可选，用于访问需登录资源" />
-            </el-form-item>
-            <el-form-item label="蜜柑密码">
-              <el-input v-model="systemForm.mikan_password" type="password" show-password placeholder="留空表示不修改" />
-            </el-form-item>
             <el-form-item label="代理地址">
               <el-input v-model="systemForm.proxy" placeholder="可选，如 http://127.0.0.1:7890" />
             </el-form-item>
@@ -138,8 +132,6 @@ const userRssUrl = ref('')
 const systemLoading = ref(false)
 const systemForm = reactive({
   mikan_url: '',
-  mikan_username: '',
-  mikan_password: '',
   proxy: '',
   registration_mode: 'open',
 })
@@ -256,8 +248,6 @@ async function fetchSystemSettings() {
     const response = await settingsApi.getSystem()
     const data = response.data
     systemForm.mikan_url = data.mikan_url
-    systemForm.mikan_username = data.mikan_username
-    systemForm.mikan_password = ''
     systemForm.proxy = data.proxy
     systemForm.registration_mode = data.registration_mode
   } catch {
@@ -268,18 +258,13 @@ async function fetchSystemSettings() {
 async function handleUpdateSystem() {
   const payload: Record<string, unknown> = {
     mikan_url: systemForm.mikan_url,
-    mikan_username: systemForm.mikan_username,
     proxy: systemForm.proxy,
     registration_mode: systemForm.registration_mode,
-  }
-  if (systemForm.mikan_password) {
-    payload.mikan_password = systemForm.mikan_password
   }
   systemLoading.value = true
   try {
     await settingsApi.updateSystem(payload)
     ElMessage.success('系统配置已保存')
-    systemForm.mikan_password = ''
   } catch {
     // Error handled by interceptor
   } finally {

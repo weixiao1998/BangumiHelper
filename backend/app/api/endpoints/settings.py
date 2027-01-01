@@ -18,7 +18,6 @@ async def get_current_admin_user(current_user: User = Depends(get_current_active
 def _to_response(cfg) -> SystemSettingsResponse:
     return SystemSettingsResponse(
         mikan_url=cfg.mikan_url,
-        mikan_username=cfg.mikan_username,
         proxy=cfg.proxy,
         registration_mode=cfg.registration_mode,
     )
@@ -39,8 +38,5 @@ async def update_system_settings(
     # registration_mode 校验
     if "registration_mode" in update_data and not RegistrationMode.is_valid(update_data["registration_mode"]):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="无效的注册模式")
-    # 密码留空表示不修改
-    if update_data.get("mikan_password") == "":
-        update_data.pop("mikan_password")
     cfg = await SystemConfig.update(update_data)
     return _to_response(cfg)
