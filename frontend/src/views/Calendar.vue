@@ -44,8 +44,28 @@
               <div class="name" :title="bangumi.name">{{ bangumi.name }}</div>
               <div class="meta">
                 <el-tag v-if="bangumi.is_subscribed" type="success" size="small">已订阅</el-tag>
-                <el-tag v-if="bangumi.is_unaired" type="warning" size="small">未开播</el-tag>
-                <el-tag v-if="bangumi.seasons && bangumi.seasons.length" type="info" size="small">{{ formatSeasons(bangumi.seasons) }}</el-tag>
+                <el-tag v-if="typeBadgeLabel(bangumi.update_time)" type="warning" size="small">
+                  {{ typeBadgeLabel(bangumi.update_time) }}
+                </el-tag>
+                <el-tag v-if="grayLabel(bangumi)" :type="grayTagType(bangumi)" size="small">
+                  {{ grayLabel(bangumi) }}
+                </el-tag>
+                <el-tag
+                  v-if="bangumi.seasons && bangumi.seasons.length"
+                  type="info"
+                  size="small"
+                  class="season-tag"
+                >
+                  {{ formatSeasons(visibleSeasons(bangumi)) }}
+                </el-tag>
+                <button
+                  v-if="hiddenSeasonCount(bangumi) > 0"
+                  type="button"
+                  class="seasons-toggle"
+                  @click.stop="toggleSeasons(bangumi.id)"
+                >
+                  {{ isSeasonsExpanded(bangumi.id) ? '收起' : `+${hiddenSeasonCount(bangumi)}` }}
+                </button>
               </div>
             </div>
           </el-card>
@@ -62,6 +82,7 @@ import { ElMessage } from 'element-plus'
 import { bangumiApi } from '@/api'
 import { useUserStore } from '@/stores/user'
 import { coverSrcset, coverThumb } from '@/utils/cover'
+import { formatSeasons, getRecentSeasons, grayState, typeBadgeLabel } from '@/utils/bangumi'
 
 interface BangumiItem {
   id: number
@@ -88,6 +109,7 @@ const loading = ref(false)
 const refreshing = ref(false)
 const dataSource = ref('mikan')
 const calendarData = ref<CalendarDay[]>([])
+const expandedSeasons = ref<Set<number>>(new Set())
 
 const initialShanghaiDate = getShanghaiDateParts()
 const year = ref(initialShanghaiDate.year)
@@ -99,28 +121,6 @@ const seasonOptions = [
   { value: '秋', label: '秋季' },
   { value: '冬', label: '冬季' },
 ]
-
-const seasonOrder = ['春', '夏', '秋', '冬']
-
-// 把 ["2026 夏", "2026 春"] 合并成一个紧凑标签 "2026 春·夏"，
-// 年番跨多季时如 "2025 春·夏·秋·冬 / 2026 春·夏"。
-function formatSeasons(seasons: string[]): string {
-  const byYear: Record<number, string[]> = {}
-  for (const s of seasons) {
-    const m = s.match(/^(\d{4})\s+(春|夏|秋|冬)$/)
-    if (!m) continue
-    const y = Number(m[1])
-    const q = m[2]
-    ;(byYear[y] ||= []).push(q)
-  }
-  return Object.keys(byYear)
-    .sort((a, b) => Number(a) - Number(b))
-    .map((y) => {
-      const qs = byYear[Number(y)].sort((a, b) => seasonOrder.indexOf(a) - seasonOrder.indexOf(b))
-      return `${y} ${qs.join('·')}`
-    })
-    .join(' / ')
-}
 
 function seasonFromMonth(month: number): string {
   if (month >= 1 && month <= 3) return '冬'
@@ -183,10 +183,40 @@ function isToday(weekday: string): boolean {
   return (weekday || '').toLowerCase() === todayWeekdayKey()
 }
 
-// 灰色卡片：API 推断的“暂无资源”（is_gray=true）或尚未开播（is_unaired=true）。
-// 旧数据迁移后 is_gray 为 null，不会误判成灰卡；正常卡片不加任何额外 class。
+// 灰色卡片：区分“未开播”和“已开播 · 暂无资源”；旧数据 is_gray=null 不误判、不加 class。
 function isGrayCard(bangumi: BangumiItem): boolean {
-  return bangumi.is_gray === true || bangumi.is_unaired === true
+  return grayState(bangumi) !== null
+}
+
+function grayLabel(bangumi: BangumiItem): string {
+  return grayState(bangumi)?.label || ''
+}
+
+function grayTagType(bangumi: BangumiItem): 'warning' | 'info' {
+  return grayState(bangumi)?.kind === 'unaired' ? 'warning' : 'info'
+}
+
+function isSeasonsExpanded(id: number): boolean {
+  return expandedSeasons.value.has(id)
+}
+
+function toggleSeasons(id: number): void {
+  const next = new Set(expandedSeasons.value)
+  if (next.has(id)) {
+    next.delete(id)
+  } else {
+    next.add(id)
+  }
+  expandedSeasons.value = next
+}
+
+function visibleSeasons(bangumi: BangumiItem): string[] {
+  if (isSeasonsExpanded(bangumi.id)) return bangumi.seasons
+  return getRecentSeasons(bangumi.seasons).visible
+}
+
+function hiddenSeasonCount(bangumi: BangumiItem): number {
+  return getRecentSeasons(bangumi.seasons).hiddenCount
 }
 
 // 以「今天」为起点重排：今天在最前，其后按星期顺序轮转（今天之后的本周日期在前），
@@ -222,6 +252,7 @@ async function fetchCalendar() {
   loading.value = true
   try {
     const response = await bangumiApi.getCalendar(dataSource.value, year.value, season.value)
+    expandedSeasons.value = new Set()
     calendarData.value = sortFromToday(response.data)
   } catch {
     // Error handled by interceptor

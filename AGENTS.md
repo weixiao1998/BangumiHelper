@@ -102,7 +102,7 @@ frontend/src/
 - **Lint**: Ruff line-length=120, target=py314, 忽略 E501
 - **认证**: JWT, 首个注册用户自动成为管理员
 - **季度建模**: 番剧与季度（年份+春/夏/秋/冬）是多对多（半年番/年番跨多季），用 `bangumi_seasons` 关联表表达，不放 bangumi 列；季度值与蜜柑 `season` 参数一致。刷新时把 API 返回的完整 `seasons` 去重后批量幂等 upsert（先按 `(bangumi_id, year, season)` 预查，避免 N+1），**不删除旧关联**；`type=WEB` 入库并以 `update_time=WEB` 单独分组，剧场版/OVA 分别为 `Movie`/`OVA`
-- **灰卡/未开播状态**: `bangumi.start_date`、`source_updated_at`、`is_gray`（migration 015，全部可空以兼容旧数据）；`is_gray=True` 表示蜜柑 `updatedAt` 为空（暂无资源），`is_unaired` 按 `start_date > now` 实时计算并在 API 输出。`Bangumi.status` 是历史未使用字段，不要复用；前端日历对 `is_gray=true` 或 `is_unaired=true` 的卡片加 `.bangumi-card--gray`
+- **灰卡/未开播状态**: `bangumi.start_date`、`source_updated_at`、`is_gray`（migration 015，全部可空以兼容旧数据）；`is_gray=True` 表示蜜柑 `updatedAt` 为空（暂无资源），`is_unaired` 按 `start_date > now` 实时计算并在 API 输出。`Bangumi.status` 是历史未使用字段，不要复用。前端日历/详情按 `is_unaired` 显示“未开播”、按 `is_gray && !is_unaired` 显示“已开播 · 暂无资源”，日历卡片对两者加 `.bangumi-card--gray`；Movie/OVA/WEB 在日历卡片与详情页显示类型角标；卡片/详情 seasons 默认折叠为最近 2 季，其余用 `+N` 展开/收起（完整 seasons 仍入库保留）
 - **配置分层**: 引导配置（SECRET_KEY/DB_* 等）在 `.env`，改后需 `up -d` 重建容器；运行时配置（MIKAN_URL/蜜柑账号/代理/注册模式 等）存 DB，由管理 UI「系统设置」维护，即时生效
 - **时间处理**: 后端统一使用 UTC 时间存储和传输，前端使用 `dayjs.utc().local()` 转为用户本地时间显示。时间工具函数位于 `app/core/utils.py`；当前番剧季度前后端统一按 `Asia/Shanghai` 判定（避免 UTC 月初 8 小时错位）
 - **封面代理**: `GET /api/bangumi/{id}/cover` 免认证（`<img>` 无法携带 JWT header）；支持 `?w=`（64~1600）返回缩略图并缓存到 `{DATA_DIR}/covers`。列表/卡片用 `utils/cover.ts` 的 `coverThumb`/`coverSrcset` 按显示宽度取小图（避免浏览器把 1200px 原图大幅缩小导致线条发黑），详情页保持原图
