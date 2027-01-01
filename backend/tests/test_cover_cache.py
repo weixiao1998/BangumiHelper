@@ -30,6 +30,18 @@ def test_resize_cover_rejects_invalid_image():
         cover_cache._resize_cover(b"not an image", 320)
 
 
+def test_candidate_cover_urls_include_mikanani_alias_for_mikanime_redirect():
+    # mikanime.tv 会把 /images/Bangumi/... 302 到 mikanani.me 的小写路径导致 404；
+    # 别名兜底保留路径大小写，应回退到 mikanani.me 的同路径。
+    urls = cover_cache._candidate_cover_urls(
+        "https://mikanime.tv/images/Bangumi/201310/91d95f43.jpg"
+    )
+    assert urls == [
+        "https://mikanime.tv/images/Bangumi/201310/91d95f43.jpg",
+        "https://mikanani.me/images/Bangumi/201310/91d95f43.jpg",
+    ]
+
+
 async def test_get_cover_response_generates_and_caches_thumbnail(monkeypatch, tmp_path):
     monkeypatch.setattr(cover_cache.settings, "DATA_DIR", str(tmp_path))
     cover_url = "https://mikanani.me/images/Bangumi/202610/example.jpg"
