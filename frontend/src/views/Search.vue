@@ -56,6 +56,15 @@
       class="search-alert"
     />
 
+    <el-alert
+      v-if="mode === 'bangumi' && upstreamMoreUnaggregated && !loading && !error"
+      type="info"
+      title="上游单集结果超过 200 条，当前仅聚合了前 200 条单集，后续单集未计入番剧候选"
+      :closable="false"
+      show-icon
+      class="search-alert"
+    />
+
     <el-skeleton v-if="loading" :rows="8" animated class="search-skeleton" />
 
     <el-result v-else-if="error" icon="error" title="搜索失败" :sub-title="error">
@@ -280,6 +289,7 @@ const error = ref<string | null>(null)
 const loadMoreError = ref<string | null>(null)
 const warning = ref<string | null>(null)
 const truncated = ref(false)
+const upstreamMoreUnaggregated = ref(false)
 
 const bangumiResults = ref<BangumiSearchItem[]>([])
 const episodeResults = ref<EpisodeSearchItem[]>([])
@@ -351,6 +361,7 @@ function resetSearchState() {
   loadMoreError.value = null
   warning.value = null
   truncated.value = false
+  upstreamMoreUnaggregated.value = false
   loading.value = false
   loadingMore.value = false
   bangumiResults.value = []
@@ -407,6 +418,7 @@ async function runFullSearch(keyword: string, nextMode: SearchMode, targetPage =
   loadMoreError.value = null
   warning.value = null
   truncated.value = false
+  upstreamMoreUnaggregated.value = false
   bangumiResults.value = []
   episodeResults.value = []
   hasMore.value = false
@@ -430,6 +442,7 @@ async function runFullSearch(keyword: string, nextMode: SearchMode, targetPage =
       const data = response.data as BangumiSearchResponse
       bangumiResults.value = data.items || []
       truncated.value = Boolean(data.truncated)
+      upstreamMoreUnaggregated.value = Boolean(data.upstream_more_unaggregated)
       warning.value = data.warning || null
       hasMore.value = false
       loadedPage.value = 1

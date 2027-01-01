@@ -1,3 +1,5 @@
+import asyncio
+import re
 from datetime import UTC
 from typing import Literal
 
@@ -26,11 +28,11 @@ from app.schemas import (
     SearchResult,
 )
 from app.services.cover_cache import get_cover_response
-from app.services.data_sources import get_data_source
 from app.services.data_sources import get_available_data_sources, get_data_source
 from app.services.data_sources.base import DataSourceError
 from app.services.search_service import (
     BANGUMI_SEARCH_LIMIT,
+    DETAIL_FILL_ITEM_TIMEOUT_SECONDS,
     UPSTREAM_DETAIL_FILL_LIMIT,
     UpstreamBangumiMatch,
     build_bangumi_search_candidates,
@@ -39,12 +41,17 @@ from app.services.search_service import (
     fetch_bangumi_detail_cached,
     fetch_upstream_bangumi_details,
     fetch_upstream_bangumi_matches,
+    get_bangumi_detail_from_cache,
+    search_episodes_cached,
 )
 
 router = APIRouter()
 
 # 详情页剧集异步刷新的最小间隔（秒）：进入详情页时距上次剧集检查不足该时间则不重复拉取。
 _DETAIL_EPISODE_REFRESH_INTERVAL = 10 * 60  # 10 分钟
+
+# 未入库封面代理只接受纯数字的蜜柑 bangumiId（合理长度），避免任意字符串刷缓存/上游。
+_SOURCE_ID_PATTERN = re.compile(r"[0-9]{1,20}")
 
 
 async def _background_refresh_episodes(bangumi_id: int, data_source: str) -> None:
@@ -182,7 +189,13 @@ async def _search_episode_resources(
 ) -> EpisodeSearchResponse:
     source = await get_data_source(data_source)
     try:
-        page_data = await source.search_episodes(keyword, page=page, page_size=page_size)
+        page_data = await search_episodes_cached(
+            source,
+            data_source,
+            keyword,
+            page=page,
+            page_size=page_size,
+        )
     finally:
         await source.close()
 
@@ -207,8 +220,13 @@ async def _search_bangumi_cards(
         upstream_failed = False
         upstream_error: DataSourceError | None = None
         upstream_matches: dict[str, UpstreamBangumiMatch] = {}
+        upstream_has_more = False
         try:
-            upstream_matches, _ = await fetch_upstream_bangumi_matches(source, keyword)
+            upstream_matches, upstream_has_more = await fetch_upstream_bangumi_matches(
+                source,
+                keyword,
+                data_source,
+            )
         except DataSourceError as exc:
             upstream_failed = True
             upstream_error = exc
@@ -280,6 +298,7 @@ async def _search_bangumi_cards(
             page_size=BANGUMI_SEARCH_LIMIT,
             has_more=False,
             truncated=truncated,
+            upstream_more_unaggregated=upstream_has_more,
             warning=warning,
         )
     finally:
@@ -336,7 +355,7 @@ async def ensure_bangumi(
 
     source = await get_data_source(payload.data_source)
     try:
-        bangumi = await source.ensure_bangumi(session, source_id)
+        bangumi = await source.ensure_bangumi(session, source_id, data_source=payload.data_source)
     finally:
         await source.close()
 
@@ -367,14 +386,30 @@ async def get_source_cover(
 
     与本地封面 `/api/bangumi/{id}/cover` 分开：这里按数据源 bangumiId 从详情缓存
     解析封面，并复用 cover_cache 的别名兜底（如 mikanime.tv 302 小写路径 404）。
+    图片请求无法携带 Authorization 头，不能强制依赖 JWT；改以纯数字 ID 校验、
+    进程级上游并发闸门、短超时与负缓存限制滥用。
     """
-    normalized_id = str(source_id).strip()
-    if not normalized_id or normalized_id.strip("0") == "":
+    if data_source not in get_available_data_sources():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="无效的数据源")
+    normalized_id = str(source_id)
+    if not _SOURCE_ID_PATTERN.fullmatch(normalized_id) or not normalized_id.strip("0"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="封面不存在")
+
+    # 缓存命中优先：正缓存/404 负缓存都不创建 source、不占用上游并发。
+    cache_hit, cached_info = get_bangumi_detail_from_cache(data_source, normalized_id)
+    if cache_hit:
+        if cached_info is None or not cached_info.cover:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="封面不存在")
+        return await get_cover_response(cached_info.cover, width=w)
 
     source = await get_data_source(data_source)
     try:
-        info = await fetch_bangumi_detail_cached(source, data_source, normalized_id)
+        try:
+            async with asyncio.timeout(DETAIL_FILL_ITEM_TIMEOUT_SECONDS):
+                info = await fetch_bangumi_detail_cached(source, data_source, normalized_id)
+        except TimeoutError:
+            logger.warning(f"[SourceCover] 番剧 {normalized_id} 封面详情获取超时")
+            raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail="封面获取超时")
     finally:
         await source.close()
 
@@ -625,7 +660,12 @@ async def refresh_bangumi_episodes(
 @router.get("/{bangumi_id}/episodes", response_model=list[SearchResult])
 async def get_bangumi_episodes(
     bangumi_id: int,
-    max_page: int = Query(default=3, description="最大抓取页数"),
+    max_page: int = Query(
+        default=3,
+        ge=1,
+        le=50,
+        description="最大抓取页数（1-50，默认 3）",
+    ),
     data_source: str = Query(default="mikan", description="数据源"),
     session: AsyncSession = Depends(get_async_session),
     current_user: User = Depends(get_current_active_user),

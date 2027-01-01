@@ -2,6 +2,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
 
+from loguru import logger
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -160,9 +162,16 @@ class BaseDataSource(ABC):
             has_more=len(episodes) > safe_page_size,
         )
 
-    async def ensure_bangumi(self, session: AsyncSession, bangumi_id: str) -> Bangumi | None:
-        """按需把单个数据源番剧写入本地数据库；已存在时幂等更新元信息。"""
-        info = await self.fetch_single_bangumi(str(bangumi_id))
+    async def ensure_bangumi(
+        self, session: AsyncSession, bangumi_id: str, *, data_source: str = ""
+    ) -> Bangumi | None:
+        """按需把单个数据源番剧写入本地数据库；复用详情 TTL 缓存并合并同 ID 并发上游请求。"""
+        # 延迟导入避免 base -> search_service 的模块级循环依赖。
+        from app.services.search_service import fetch_bangumi_detail_cached
+
+        # API 调用传入真实 data_source 以复用搜索/封面共享缓存；直接调用时按数据源类隔离。
+        cache_namespace = data_source or f"class:{type(self).__name__}"
+        info = await fetch_bangumi_detail_cached(self, cache_namespace, str(bangumi_id))
         if info is None:
             return None
         if not info.keyword:
@@ -172,12 +181,17 @@ class BaseDataSource(ABC):
             return saved.get(info.keyword)
         except IntegrityError:
             # 并发 ensure 同一番剧时，另一请求可能已先插入并触发唯一约束；
-            # 回滚后按 keyword 重查并返回已有记录，保证接口幂等。
-            from sqlalchemy import select
-
+            # 回滚后按 keyword 重查：只有确实命中已有记录才当作并发幂等返回，
+            # 重查为空说明不是可归并的并发冲突，记录日志并继续抛出，避免误报 404。
             await session.rollback()
             result = await session.execute(select(Bangumi).where(Bangumi.keyword == info.keyword))
-            return result.scalar_one_or_none()
+            existing = result.scalar_one_or_none()
+            if existing is None:
+                logger.exception(
+                    f"[Ensure] IntegrityError for bangumi {info.keyword} but no existing row found; re-raising"
+                )
+                raise
+            return existing
 
     async def fetch_bangumi_update_signal(self, bangumi_id: str) -> BangumiUpdateSignal | None:
         """获取番剧的轻量更新信号（默认复用详情接口，不拉取剧集列表）。
@@ -208,8 +222,6 @@ async def upsert_bangumi_infos(
 
     日历刷新与按需 ensure 共用该逻辑：一次预查已有番剧、一次预查季度关联，避免 N+1。
     """
-    from sqlalchemy import select
-
     from app.models.models import Bangumi, BangumiSeason
 
     if not bangumi_list:
@@ -251,8 +263,9 @@ async def upsert_bangumi_infos(
                 bangumi.description = bangumi_info.description
             if bangumi_info.subtitle_groups:
                 bangumi.subtitle_groups = bangumi_info.subtitle_groups
-            if bangumi_info.start_date is not None:
-                bangumi.start_date = bangumi_info.start_date
+            # start_date 也显式写回（含 None）：上游清空 startDate 时清除本地旧值，
+            # 避免 is_unaired 永久残留。
+            bangumi.start_date = bangumi_info.start_date
             # 数据源明确提供灰卡状态时再更新；updatedAt 为空也要显式写回 None
             if bangumi_info.is_gray is not None:
                 bangumi.is_gray = bangumi_info.is_gray

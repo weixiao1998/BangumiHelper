@@ -105,6 +105,7 @@ export interface BangumiSearchResponse {
   page_size: number
   has_more: boolean
   truncated: boolean
+  upstream_more_unaggregated: boolean
   warning: string | null
 }
 

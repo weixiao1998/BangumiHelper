@@ -66,7 +66,10 @@ async def refresh_bangumi_calendar():
         finally:
             try:
                 if source is not None:
-                    await source.close()
+                    try:
+                        await source.close()
+                    except Exception as close_error:
+                        logger.warning(f"[Scheduler] Failed to close source {source_name}: {close_error}")
             finally:
                 calendar_refresh_lock.release()
 
@@ -275,7 +278,10 @@ async def refresh_episodes(max_bangumi: int | None = None):
                     await session.rollback()
     finally:
         for source in sources.values():
-            await source.close()
+            try:
+                await source.close()
+            except Exception as e:
+                logger.warning(f"[Scheduler] Failed to close episode refresh source: {e}")
 
     logger.info(
         f"[Scheduler] Episode refresh completed, checked {checked} bangumi, refreshed {refreshed}, "

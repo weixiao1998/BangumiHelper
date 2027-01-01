@@ -232,6 +232,45 @@ async def test_fetch_and_save_explicitly_clears_resource_time_when_api_updated_a
     assert existing.start_date == datetime(2026, 1, 1, 0, 0)
 
 
+@pytest.mark.asyncio
+async def test_fetch_and_save_clears_start_date_when_upstream_clears_it():
+    existing = Bangumi(
+        id=1,
+        name="旧番",
+        keyword="100",
+        update_time="Mon",
+        data_source="mikan",
+        status=0,
+        start_date=datetime(2026, 1, 1, 0, 0),
+        source_updated_at=datetime(2026, 1, 2, 0, 0),
+        is_gray=False,
+    )
+    existing.seasons = []
+    session = _FakeSession(bangumis=[existing], seasons=[])
+    source = _DummySource(
+        [
+            BangumiInfo(
+                name="旧番",
+                keyword="100",
+                update_time="WEB",
+                data_source="mikan",
+                seasons=[(2027, "冬")],
+                start_date=None,
+                source_updated_at=None,
+                is_gray=True,
+            )
+        ]
+    )
+
+    await source.fetch_and_save_bangumi(session, year=2027, season="冬")
+    assert existing.start_date is None
+    assert existing.is_gray is True
+    assert existing.source_updated_at is None
+    response = BangumiListResponse.model_validate(existing)
+    assert response.start_date is None
+    assert response.is_unaired is False
+
+
 def test_legacy_bangumi_data_without_air_fields_is_not_gray_and_compatible():
     legacy = Bangumi(
         id=1,
@@ -269,12 +308,17 @@ def test_gray_and_unaired_status_fields_in_api_output():
         is_gray=True,
     )
     future.seasons = []
-    payload = BangumiListResponse.model_validate(future).model_dump()
+    future_response = BangumiListResponse.model_validate(future)
+    payload = future_response.model_dump()
+    json_payload = future_response.model_dump(mode="json")
     assert payload["update_time"] == "WEB"
     assert payload["is_gray"] is True
     assert payload["is_unaired"] is True
     assert payload["source_updated_at"] is None
     assert payload["start_date"] is not None
+    # naive UTC 时间在 JSON 响应中必须显式带 Z 标记，避免外部消费方误读为本地时间
+    assert json_payload["start_date"] == "2099-01-01T00:00:00Z"
+    assert json_payload["source_updated_at"] is None
 
     aired = Bangumi(
         id=3,
@@ -288,9 +332,13 @@ def test_gray_and_unaired_status_fields_in_api_output():
         is_gray=False,
     )
     aired.seasons = []
-    aired_payload = BangumiListResponse.model_validate(aired).model_dump()
+    aired_response = BangumiListResponse.model_validate(aired)
+    aired_payload = aired_response.model_dump()
+    aired_json = aired_response.model_dump(mode="json")
     assert aired_payload["is_gray"] is False
     assert aired_payload["is_unaired"] is False
+    assert aired_json["start_date"] == "2020-01-01T00:00:00Z"
+    assert aired_json["source_updated_at"] == "2027-01-01T00:00:00Z"
 
 
 def test_gray_reason_flags_distinguish_unaired_and_no_resources():

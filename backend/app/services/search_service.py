@@ -23,6 +23,7 @@ from app.services.data_sources.base import (
     BaseDataSource,
     DataSourceError,
     EpisodeInfo,
+    EpisodeSearchPage,
     normalize_season_pairs,
 )
 
@@ -36,6 +37,10 @@ DETAIL_CACHE_MAX_SIZE = 256
 DETAIL_NEGATIVE_CACHE_TTL_SECONDS = 60
 DETAIL_FILL_ITEM_TIMEOUT_SECONDS = 5.0
 DETAIL_FILL_OVERALL_TIMEOUT_SECONDS = 7.0
+SEARCH_CACHE_TTL_SECONDS = 60
+SEARCH_CACHE_MAX_SIZE = 128
+SEARCH_UPSTREAM_CONCURRENCY = 8
+SEARCH_UPSTREAM_TIMEOUT_SECONDS = 10.0
 
 _WEEKDAY_UPDATE_KEYS = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
 _DETAIL_NOT_FOUND = object()
@@ -57,15 +62,15 @@ def _content_type_from_update_time(update_time: str | None) -> str | None:
 
 
 class TTLCache:
-    """带容量上限的最短 TTL 缓存，用于未入库番剧详情补齐。"""
+    """带容量上限的短 TTL 缓存，用于详情补齐、搜索页与负缓存。"""
 
     def __init__(self, ttl: float, max_size: int, clock=time.monotonic):
         self.ttl = ttl
         self.max_size = max(1, max_size)
         self._clock = clock
-        self._items: OrderedDict[tuple[str, str], tuple[float, object]] = OrderedDict()
+        self._items: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
 
-    def get(self, key: tuple[str, str]):
+    def get(self, key: tuple):
         entry = self._items.get(key)
         if entry is None:
             return None
@@ -76,7 +81,7 @@ class TTLCache:
         self._items.move_to_end(key)
         return value
 
-    def set(self, key: tuple[str, str], value, ttl: float | None = None) -> None:
+    def set(self, key: tuple, value, ttl: float | None = None) -> None:
         now = self._clock()
         expired = [item_key for item_key, (expires_at, _) in self._items.items() if expires_at <= now]
         for item_key in expired:
@@ -92,6 +97,7 @@ class TTLCache:
 
 
 _detail_cache = TTLCache(ttl=DETAIL_CACHE_TTL_SECONDS, max_size=DETAIL_CACHE_MAX_SIZE)
+_search_cache = TTLCache(ttl=SEARCH_CACHE_TTL_SECONDS, max_size=SEARCH_CACHE_MAX_SIZE)
 
 
 def get_detail_cache() -> TTLCache:
@@ -100,6 +106,107 @@ def get_detail_cache() -> TTLCache:
 
 def clear_detail_cache() -> None:
     _detail_cache.clear()
+
+
+def get_search_cache() -> TTLCache:
+    return _search_cache
+
+
+def clear_search_cache() -> None:
+    _search_cache.clear()
+
+
+class _LoopBoundSemaphore:
+    """进程级并发上限；按当前事件循环惰性重建，避免测试中多个事件循环互相绑定。"""
+
+    def __init__(self, limit: int):
+        self._limit = max(1, limit)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._semaphore: asyncio.Semaphore | None = None
+
+    def _current(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._loop is not loop:
+            self._semaphore = asyncio.Semaphore(self._limit)
+            self._loop = loop
+        return self._semaphore
+
+    async def __aenter__(self):
+        await self._current().acquire()
+        return self
+
+    async def __aexit__(self, *args):
+        self._current().release()
+        return False
+
+
+def _consume_future_exception(future: asyncio.Future) -> None:
+    """标记异常已读取，避免无等待者时事件循环打印未取回异常警告。"""
+    if not future.cancelled():
+        future.exception()
+
+
+class _LoopBoundInFlight:
+    """同 key 并发请求合并（singleflight）；共享结果/异常，完成后移除。"""
+
+    def __init__(self):
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._futures: dict[tuple, asyncio.Future] = {}
+
+    async def run(self, key: tuple, factory):
+        loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not loop:
+            self._futures = {}
+        self._loop = loop
+        existing = self._futures.get(key)
+        if existing is not None:
+            return await asyncio.shield(existing)
+
+        future = loop.create_future()
+        future.add_done_callback(_consume_future_exception)
+        self._futures[key] = future
+        try:
+            result = await factory()
+        except BaseException as exc:
+            if not future.done():
+                if isinstance(exc, asyncio.CancelledError):
+                    # 不让单个调用方的取消把其他等待者一起取消（否则会漏成 BaseException）。
+                    future.set_exception(DataSourceError("上游请求已取消"))
+                else:
+                    future.set_exception(exc)
+            raise
+        else:
+            if not future.done():
+                future.set_result(result)
+            return result
+        finally:
+            if self._futures.get(key) is future:
+                self._futures.pop(key, None)
+
+
+# 所有未命中缓存的番剧详情上游请求共用一个进程级并发闸门（含搜索补齐与封面代理）。
+_detail_upstream_gate = _LoopBoundSemaphore(UPSTREAM_DETAIL_CONCURRENCY)
+_search_upstream_gate = _LoopBoundSemaphore(SEARCH_UPSTREAM_CONCURRENCY)
+_detail_inflight = _LoopBoundInFlight()
+_search_inflight = _LoopBoundInFlight()
+
+
+def get_bangumi_detail_from_cache(
+    data_source: str,
+    bangumi_id: str,
+    *,
+    cache: TTLCache | None = None,
+) -> tuple[bool, BangumiInfo | None]:
+    """只读详情缓存（含 404 负缓存），不触发上游请求；返回 (hit, info)。"""
+    cache = cache or _detail_cache
+    cached = cache.get((data_source, bangumi_id))
+    if cached is None:
+        return False, None
+    if cached is _DETAIL_NOT_FOUND:
+        return True, None
+    if isinstance(cached, BangumiInfo):
+        return True, cached
+    return False, None
 
 
 async def fetch_bangumi_detail_cached(
@@ -118,12 +225,65 @@ async def fetch_bangumi_detail_cached(
     if cached is _DETAIL_NOT_FOUND:
         return None
 
-    info = await source.fetch_single_bangumi(bangumi_id)
-    if info is None:
-        cache.set(key, _DETAIL_NOT_FOUND, ttl=DETAIL_NEGATIVE_CACHE_TTL_SECONDS)
-    else:
-        cache.set(key, info)
-    return info
+    async def _fetch() -> BangumiInfo | None:
+        # 缓存未命中才占用上游并发闸门；等锁期间若已有并发请求写入缓存则直接复用。
+        async with _detail_upstream_gate:
+            cached_now = cache.get(key)
+            if isinstance(cached_now, BangumiInfo):
+                return cached_now
+            if cached_now is _DETAIL_NOT_FOUND:
+                return None
+
+            info = await source.fetch_single_bangumi(bangumi_id)
+            if info is None:
+                cache.set(key, _DETAIL_NOT_FOUND, ttl=DETAIL_NEGATIVE_CACHE_TTL_SECONDS)
+            else:
+                cache.set(key, info)
+            return info
+
+    # 同 key（含同一缓存实例）并发未命中合并为一次上游请求。
+    return await _detail_inflight.run(("detail", id(cache), data_source, bangumi_id), _fetch)
+
+
+async def search_episodes_cached(
+    source: BaseDataSource,
+    data_source: str,
+    keyword: str,
+    page: int = 1,
+    page_size: int = 24,
+    *,
+    cache: TTLCache | None = None,
+    timeout: float | None = None,
+) -> EpisodeSearchPage:
+    """搜索单集页的短 TTL 缓存 + 同 key singleflight + 上游并发/超时限制。"""
+    cache = cache or _search_cache
+    safe_page = max(1, int(page))
+    safe_page_size = max(1, int(page_size))
+    key = (data_source, keyword, safe_page, safe_page_size)
+    cached = cache.get(key)
+    if isinstance(cached, EpisodeSearchPage):
+        return cached
+
+    effective_timeout = SEARCH_UPSTREAM_TIMEOUT_SECONDS if timeout is None else timeout
+
+    async def _fetch() -> EpisodeSearchPage:
+        async with _search_upstream_gate:
+            cached_now = cache.get(key)
+            if isinstance(cached_now, EpisodeSearchPage):
+                return cached_now
+            try:
+                async with asyncio.timeout(max(0.001, effective_timeout)):
+                    page_data = await source.search_episodes(
+                        keyword,
+                        page=safe_page,
+                        page_size=safe_page_size,
+                    )
+            except TimeoutError as exc:
+                raise DataSourceError(f"蜜柑搜索请求超时（>{effective_timeout:g}s）") from exc
+            cache.set(key, page_data)
+            return page_data
+
+    return await _search_inflight.run(("search", id(cache), *key), _fetch)
 
 
 def episode_resource_key(episode: EpisodeInfo) -> str:
@@ -373,15 +533,21 @@ def build_bangumi_search_candidates(
 async def fetch_upstream_bangumi_matches(
     source: BaseDataSource,
     keyword: str,
+    data_source: str = "mikan",
+    *,
+    cache: TTLCache | None = None,
 ) -> tuple[dict[str, UpstreamBangumiMatch], bool]:
     """有界翻页拉取上游单集资源并按 bangumiId 聚合；返回 (matches, upstream_has_more)。"""
     episodes: list[EpisodeInfo] = []
     upstream_has_more = False
     for page in range(1, BANGUMI_SEARCH_MAX_PAGES + 1):
-        page_data = await source.search_episodes(
+        page_data = await search_episodes_cached(
+            source,
+            data_source,
             keyword,
             page=page,
             page_size=BANGUMI_SEARCH_UPSTREAM_PAGE_SIZE,
+            cache=cache,
         )
         episodes.extend(page_data.items)
         upstream_has_more = page_data.has_more

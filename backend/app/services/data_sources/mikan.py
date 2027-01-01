@@ -14,6 +14,10 @@ from app.services.data_sources.base import (
 )
 
 API_PAGE_SIZE = 100
+# 分页硬上限：避免上游异常 hasMore 或调用方传入极大 max_page 导致无界请求。
+MAX_CALENDAR_PAGES = 20
+MAX_EPISODE_PAGES = 50
+DEFAULT_EPISODE_MAX_PAGES = 3
 
 CN_WEEK_MAP = {
     "星期日": "Sun",
@@ -173,12 +177,18 @@ class MikanDataSource(BaseDataSource):
         """按 page/pageSize/hasMore 取完分页结果并按 id 去重。
 
         蜜柑季度接口通常一次返回整季（hasMore=false），此循环兼容未来/其他部署
-        真正分页返回的情况；搜索保持单独只取 page=1、pageSize=100。
+        真正分页返回的情况。默认最多取 ``MAX_CALENDAR_PAGES`` 页；显式传入的页数
+        也会被限制在 1..``MAX_EPISODE_PAGES``，避免无界上游请求。
+        搜索保持单独只取 page=1、pageSize=100。
         """
         items: list[dict] = []
         seen: set[tuple] = set()
         page = 1
-        while max_pages is None or page <= max_pages:
+        if max_pages is None:
+            page_limit = MAX_CALENDAR_PAGES
+        else:
+            page_limit = max(1, min(int(max_pages), MAX_EPISODE_PAGES))
+        while page <= page_limit:
             query = dict(params or {})
             query["page"] = page
             query["pageSize"] = API_PAGE_SIZE
@@ -317,8 +327,13 @@ class MikanDataSource(BaseDataSource):
             size_text=size_text,
         )
 
-    async def fetch_episode_of_bangumi(self, bangumi_id: str, max_page: int = 3) -> list[EpisodeInfo]:
-        page_limit = max(1, int(max_page)) if max_page is not None else None
+    async def fetch_episode_of_bangumi(
+        self, bangumi_id: str, max_page: int = DEFAULT_EPISODE_MAX_PAGES
+    ) -> list[EpisodeInfo]:
+        if max_page is None:
+            page_limit = MAX_EPISODE_PAGES
+        else:
+            page_limit = max(1, min(int(max_page), MAX_EPISODE_PAGES))
         path = f"/bangumi/{quote(str(bangumi_id), safe='')}/episodes"
         items = await self._get_paginated(path, max_pages=page_limit)
 

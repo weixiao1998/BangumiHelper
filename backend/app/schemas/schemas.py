@@ -98,6 +98,14 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def _serialize_utc_datetime(value: datetime | None) -> str | None:
+    """把数据库中的 naive UTC 时间序列化为带 Z 标记的 ISO 8601。"""
+    utc_value = _as_utc(value)
+    if utc_value is None:
+        return None
+    return utc_value.isoformat().replace("+00:00", "Z")
+
+
 class BangumiBase(BaseModel):
     name: str
     keyword: str
@@ -118,6 +126,10 @@ class BangumiBase(BaseModel):
     def is_unaired(self) -> bool:
         start_date = _as_utc(self.start_date)
         return start_date is not None and start_date > utc_now()
+
+    @field_serializer("start_date", "source_updated_at", when_used="json")
+    def _serialize_utc_fields(self, value: datetime | None) -> str | None:
+        return _serialize_utc_datetime(value)
 
 
 class BangumiCreate(BangumiBase):
@@ -374,6 +386,10 @@ class BangumiSearchItem(BaseModel):
         start_date = _as_utc(self.start_date)
         return start_date is not None and start_date > utc_now()
 
+    @field_serializer("start_date", "source_updated_at", when_used="json")
+    def _serialize_utc_fields(self, value: datetime | None) -> str | None:
+        return _serialize_utc_datetime(value)
+
 
 class BangumiSearchResponse(BaseModel):
     mode: Literal["bangumi"] = "bangumi"
@@ -383,6 +399,8 @@ class BangumiSearchResponse(BaseModel):
     page_size: int = 24
     has_more: bool = False
     truncated: bool = False
+    # 上游单集还有更多页未聚合（仅聚合前 200 条），用于显式暴露完整性而不是静默丢失。
+    upstream_more_unaggregated: bool = False
     warning: str | None = None
 
 

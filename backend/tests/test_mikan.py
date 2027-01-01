@@ -6,6 +6,8 @@ import pytest
 from app.core.system_config import SystemSettings
 from app.services.data_sources.base import DataSourceError
 from app.services.data_sources.mikan import (
+    MAX_CALENDAR_PAGES,
+    MAX_EPISODE_PAGES,
     MikanDataSource,
     map_update_time,
     parse_episode_number,
@@ -195,6 +197,32 @@ async def test_calendar_paginates_follows_has_more_and_deduplicates_ids():
 
 
 @pytest.mark.asyncio
+async def test_calendar_pagination_stops_at_hard_page_cap():
+    source = _make_source()
+
+    async def fake_get_json(path, params=None, **kwargs):
+        assert path == "/bangumi"
+        page = params["page"]
+        return {
+            "items": [_calendar_item(1000 + page)],
+            "page": page,
+            "pageSize": 100,
+            "total": 9999,
+            "hasMore": True,
+        }
+
+    source._get_json = AsyncMock(side_effect=fake_get_json)
+    result = await source.fetch_bangumi_calendar()
+
+    assert MAX_CALENDAR_PAGES == 20
+    assert source._get_json.await_count == MAX_CALENDAR_PAGES
+    assert len(result) == MAX_CALENDAR_PAGES
+    assert [call.args[1]["page"] for call in source._get_json.await_args_list] == list(
+        range(1, MAX_CALENDAR_PAGES + 1)
+    )
+
+
+@pytest.mark.asyncio
 async def test_calendar_fallback_years_when_api_omits_seasons():
     source = _make_source()
     item = _calendar_item(999)
@@ -348,6 +376,35 @@ async def test_episodes_respects_max_page():
     assert len(episodes) == 1
     assert source._get_json.await_count == 1
     assert source._get_json.await_args.args[1]["page"] == 1
+
+
+@pytest.mark.asyncio
+async def test_episode_pagination_is_clamped_to_hard_limit():
+    source = _make_source()
+
+    async def fake_get_json(path, params=None, **kwargs):
+        assert path == "/bangumi/3887/episodes"
+        page = params["page"]
+        return {
+            "items": [{"id": page, "title": f"[A] 番剧 {page:02d}"}],
+            "page": page,
+            "pageSize": 100,
+            "total": 9999,
+            "hasMore": True,
+        }
+
+    source._get_json = AsyncMock(side_effect=fake_get_json)
+    episodes = await source.fetch_episode_of_bangumi("3887", max_page=999)
+
+    assert MAX_EPISODE_PAGES == 50
+    assert source._get_json.await_count == MAX_EPISODE_PAGES
+    assert len(episodes) == MAX_EPISODE_PAGES
+
+    # 小于 1 的 max_page 也收敛到至少 1 页，而不是变成无界或 0 次请求
+    clamped_source = _make_source()
+    clamped_source._get_json = AsyncMock(side_effect=fake_get_json)
+    await clamped_source.fetch_episode_of_bangumi("3887", max_page=0)
+    assert clamped_source._get_json.await_count == 1
 
 
 @pytest.mark.asyncio

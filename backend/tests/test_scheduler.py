@@ -1,5 +1,6 @@
 """剧集定时刷新：停更番低频轻量复查与幂等入库测试（不连数据库/上游）。"""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -75,18 +76,32 @@ class _FakeSource:
         self.signal_calls: list[str] = []
         self.episode_calls: list[tuple[str, int]] = []
         self.closed = 0
+        self.active = 0
+        self.max_active = 0
 
     async def fetch_bangumi_update_signal(self, bangumi_id: str):
         self.signal_calls.append(bangumi_id)
-        if self.signal_exc is not None:
-            raise self.signal_exc
-        return self.signal
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0)
+            if self.signal_exc is not None:
+                raise self.signal_exc
+            return self.signal
+        finally:
+            self.active -= 1
 
     async def fetch_episode_of_bangumi(self, bangumi_id: str, max_page: int = 3):
         self.episode_calls.append((bangumi_id, max_page))
-        if self.episodes_exc is not None:
-            raise self.episodes_exc
-        return self.episodes
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0)
+            if self.episodes_exc is not None:
+                raise self.episodes_exc
+            return self.episodes
+        finally:
+            self.active -= 1
 
     async def close(self):
         self.closed += 1
@@ -334,9 +349,43 @@ async def test_episode_refresh_respects_active_and_stale_batch_limits(monkeypatc
 
     assert len(source.episode_calls) == scheduler._EPISODE_REFRESH_BATCH_SIZE
     assert len(source.signal_calls) == scheduler._EPISODE_STALE_RECHECK_BATCH_SIZE
+    # 停更复查与活跃刷新都必须串行（并发上限 1），避免一轮内同时打爆上游
+    assert source.max_active == 1
     assert source.closed == 1
 
     checked_ids = {b.id for b in active if b.last_episode_check_at == NOW}
     stale_checked_ids = {b.id for b in stale if b.last_episode_check_at == NOW}
     assert len(checked_ids) == scheduler._EPISODE_REFRESH_BATCH_SIZE
     assert len(stale_checked_ids) == scheduler._EPISODE_STALE_RECHECK_BATCH_SIZE
+
+
+@pytest.mark.asyncio
+async def test_refresh_bangumi_calendar_closes_source_when_fetch_and_save_raises(monkeypatch):
+    class _FailingCalendarSource:
+        def __init__(self):
+            self.calls: list[tuple[int | None, str | None]] = []
+            self.closed = 0
+
+        async def fetch_and_save_bangumi(self, session, year=None, season=None):
+            self.calls.append((year, season))
+            raise DataSourceError("蜜柑 API 请求失败（HTTP 503）")
+
+        async def close(self):
+            self.closed += 1
+
+    source = _FailingCalendarSource()
+    session = _FakeSession([])
+    monkeypatch.setattr(scheduler, "async_session_maker", lambda: _FakeSessionMaker(session))
+    monkeypatch.setattr(scheduler, "get_available_data_sources", lambda: ["mikan"])
+    monkeypatch.setattr(scheduler, "current_anime_season", lambda: (2027, "冬"))
+
+    async def fake_get_data_source(_name: str):
+        return source
+
+    monkeypatch.setattr(scheduler, "get_data_source", fake_get_data_source)
+
+    await scheduler.refresh_bangumi_calendar()
+
+    assert source.calls == [(2027, "冬")]
+    assert source.closed == 1
+    assert not scheduler.calendar_refresh_lock.locked()
