@@ -1,25 +1,49 @@
 # 开发指南
 
-## Docker 开发模式
+## Docker 开发/测试模式
 
-项目提供 `docker-compose.dev.yml` 开发覆盖文件，挂载源码并启用热重载，改代码无需重建镜像。
+`docker-compose.dev.yml` **只新增** `frontend-dev`、`backend-dev` 两个开发服务，不改写生产服务；它与生产共用同一个 Compose 项目、`bangumi-network`、MySQL 服务/数据库、`backend-data` 卷和 `.env`，不创建独立数据库或网络。
 
 ```bash
-# 首次或依赖变更时构建一次
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+# 当前目录：/root/BangumiHelper
+# 生产照常运行（不要停）
+docker compose -f docker-compose.yml up -d --build
 
-# 之后启动（改代码无需任何命令，热重载自动生效）
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+# 首次或依赖变更时：构建一次开发镜像并启动测试容器
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build backend-dev frontend-dev
+
+# 之后再次启动测试容器（改源码无需任何重建命令，热重载自动生效）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d backend-dev frontend-dev
+
+# 实时看测试日志
+docker compose -f docker-compose.yml -f docker-compose.dev.yml logs -f frontend-dev backend-dev
+
+# 只停测试容器（生产容器保持运行）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml stop frontend-dev backend-dev
 ```
 
-- 后端：挂载 `backend/app`，uvicorn `--reload` 自动重载
-- 前端：挂载 `frontend`，Vite HMR 热更新，访问 `http://localhost:18001`
-- 前端 API 代理通过 `API_PROXY_TARGET=http://backend:8000` 指向容器网络内的后端
-- 依赖变更（`pyproject.toml` / `pnpm-lock.yaml`）需重新 `--build`
+### 端口约定（都在宿主机回环 127.0.0.1，公网不可达）
 
-> 生产部署使用 `docker compose up -d --build`（不加载 dev 文件），见 [deployment.md](deployment.md)。
+| 服务 | 宿主机端口 | 容器内端口 | 用途 |
+|---|---:|---:|---|
+| 生产前端 `frontend` | `10080` | `80`（Caddy 静态文件 + `/api` 代理） | 宿主机 Caddy 的 `reverse_proxy 127.0.0.1:10080` 指向这里 |
+| 测试前端 `frontend-dev` | `25173` | `25173`（Vite dev server + HMR） | 浏览器访问测试页面；Caddy 不指向它 |
+| 测试后端 `backend-dev` | `28000` | `28000`（uvicorn `--reload`） | 直接调试 API / `/docs`；前端请求经容器网络转发 |
+| 生产数据库 `db` | `13306` | `3306` | 仅管理调试用，不要暴露公网 |
+
+- 后端开发容器挂载 `backend/app`、`migrations`、`alembic.ini`、`migrate.sh`，`uvicorn --reload` 自动重载。
+- 前端开发容器挂载 `frontend`，Vite HMR 自动更新；其依赖在命名卷 `frontend-dev-node-modules` 中，与生产静态镜像无关。
+- 前端 API 代理通过 `API_PROXY_TARGET=http://backend-dev:28000` 指向测试后端；测试前端通过共享的 `bangumi-network` 访问测试后端。
+- **测试后端共享生产 MySQL 和 backend-data 卷**，测试请求会直接修改生产数据；不要在生产流量高峰做破坏性测试。测试容器设置了 `SCHEDULER_ENABLED=false`，避免第二个后端重复执行定时抓取；生产容器默认仍启用。
+- 依赖变更（`backend/pyproject.toml`、`backend/uv.lock`、`frontend/package.json`、`frontend/pnpm-lock.yaml`）才需要重新 `up -d --build backend-dev frontend-dev`；只改源码不需要重建镜像。
+- 远程服务器访问测试页面：在本机建立 `ssh -L 25173:127.0.0.1:25173 -L 28000:127.0.0.1:28000 hk99_debian`，浏览器打开 `http://localhost:25173`，API 文档 `http://localhost:28000/docs`。
+- 只删测试容器可执行 `docker compose -f docker-compose.yml -f docker-compose.dev.yml rm -sf frontend-dev backend-dev`；不要执行不带服务名的 `down`，否则生产也会停。测试依赖卷可单独 `docker volume rm bangumihelper_frontend-dev-node-modules` 后重建。
+
+> 生产部署只使用 `docker compose -f docker-compose.yml ...`，见 [deployment.md](deployment.md)。
 
 ## 本地开发（无 Docker）
+
+> 端口说明：下面是在开发工作站直接运行时使用的端口（FastAPI 18000、Vite 25173，后者来自 `vite.config.ts`）；它们不是服务器上 Docker 栈的宿主机映射。服务器上的 Docker 测试入口是 25173（前端）和 28000（后端），生产入口只有 Caddy 公网 80/443 -> 宿主机回环 10080。
 
 适用于 IDE 断点调试、需要原生运行环境的场景。需自行安装 Python 3.14、Node.js **26**（当前 LTS，见仓库根 `.nvmrc`，`nvm use` 即可）、pnpm（版本跟随 `frontend/package.json` 的 `packageManager`，当前 12.18.0）。
 
@@ -57,7 +81,7 @@ npm install -g pnpm@12.18.0
 # 安装依赖
 pnpm install
 
-# 启动开发服务器（:18001，代理 /api 到 http://localhost:18000）
+# 启动开发服务器（:25173，代理 /api 到 http://localhost:18000）
 pnpm dev
 ```
 
@@ -71,7 +95,19 @@ pnpm dev
    - `fetch_single_bangumi` - 获取单个番剧详情
    - `fetch_episode_of_bangumi` - 获取番剧剧集列表
    - `search_by_keyword` - 按关键词搜索
+   - 可选覆盖 `fetch_bangumi_update_signal`（默认复用 `fetch_single_bangumi` 的
+     `updatedAt`/`source_updated_at`）——停更番定期复查时只调用它判断是否有更新，不拉全量剧集
 3. 时间解析：使用 `beijing_to_utc()` 将数据源时间转为 UTC（如果数据源是北京时间）
+   - 蜜柑公开 API v1 的 `startDate`/`updatedAt`/`publishedAt` 是不带偏移的 **UTC** 字符串，
+     必须用 `parse_utc_datetime()` 直接按 UTC 解析，不能再套 `beijing_to_utc()`；
+   - 季度列表按 `hasMore` 翻页取全但有硬上限（20 页）；旧 `search_by_keyword` 固定 `page=1&pageSize=100`，
+     搜索页单集资源走 `search_episodes` 按 `page/pageSize(20–30)/hasMore` 分页；网络/超时/非 2xx
+     抛 `DataSourceError`（API 层统一返回 502）。
+   - 剧集列表接口 `GET /api/bangumi/{id}/episodes?max_page=` 限制 `1..50`（默认 3，越界 422）；
+     数据源内部 `fetch_episode_of_bangumi` 也会钳制到 1..50 页，避免上游异常 `hasMore` 或极大
+     `max_page` 造成无界请求。
+   - `GET /api/bangumi/search` 的 `mode` 默认 `episode` 只保证旧调用不传 mode 时的默认模式语义，
+     响应统一为新版 envelope，不再返回旧裸数组 `SearchResult`。
 4. 在 `services/data_sources/__init__.py` 的 `DATA_SOURCES` 字典中注册
 5. 如需新数据库字段：创建 Alembic 迁移
    ```bash
@@ -79,6 +115,45 @@ pnpm dev
    bash migrate.sh upgrade
    ```
 6. 更新 `schemas/schemas.py` 如需新 schema
+
+## 番剧/剧集刷新
+
+- 手动季度刷新：`POST /api/bangumi/refresh?year=YYYY&season=春|夏|秋|冬`（管理员专用；`year`/`season`
+  要么同时提供、要么都不提供以兼容全量刷新；`AnimeSeason` 校验季节与年份范围）。与定时日历刷新共用进程内
+  `calendar_refresh_lock`，同一时间只允许一个日历刷新在跑，冲突时接口返回 409。
+- 剧集定时刷新：活跃番剧按自适应间隔（1h–12h）每轮最多刷新 20 个；停更（最近一集 >15 天）不是永久跳过，
+  而是每 24h 复查（每轮最多 10 个）并先请求轻量更新信号。仅当上游 `updatedAt` 与本地
+  `source_updated_at` 不同、本地时间戳晚于 `last_episode_check_at` 或本地无剧集时才拉取剧集；
+  无变化只记录检查结果，异常回滚且不推进检查时间（不做 429/5xx/超时退避）。
+- 刷新过程中获取的 data source 一律在 `finally` 关闭，fetch/save 抛异常也不会泄漏连接；
+  `refresh_episodes` 逐个关闭，单个 close 失败不影响其余 source。
+
+## 搜索与按需入库
+
+- `GET /api/bangumi/search` 两种模式共用 envelope：`mode=episode` 分页返回单集资源（`page_size` 最大 30）；
+  `mode=bangumi` 聚合上游前 2 页（最多 200 条单集）后按 `bangumiId` 去重，最多返回 24 部。
+- 番剧模式 `truncated` 仍只在聚合后的番剧候选 >24 时置真并提示“结果较多，请补充关键词”；
+  若上游单集在第 2 页后仍有 `has_more`，响应置 `upstream_more_unaggregated=true`（前端给非阻断提示），
+  明确告知聚合不完整，避免静默丢失后续页可能出现的番剧。
+- 未入库封面 `GET /api/bangumi/source-cover/{sourceId}` 免认证（`<img>` 无法带 Authorization）：
+  `sourceId` 只接受 1..20 位纯数字，未知 `data_source` 返回 400；缓存命中优先（正缓存/负缓存都不
+  创建 source），未命中才走进程级并发闸门 + 5s 短超时 + 404 负缓存，防止任意字符串刷上游。
+- `POST /api/bangumi/ensure` 幂等入库：并发唯一约束冲突回滚后按 `keyword` 重查，仅当确实查到已有
+  行才当作并发幂等返回；重查为空说明不是可归并冲突，记录日志并重新抛出（上层 500），不会误报 404。
+
+### 蜜柑上游请求预算与缓存（只读审计结论）
+
+| 路径 | 上游请求数（典型 / 上限） | 重复/并发控制 |
+|---|---|---|
+| 定时/启动/管理端日历刷新 | 1 次 `GET /bangumi` / 硬上限 20 页 | 定时、启动与管理端共用 `calendar_refresh_lock`，重叠跳过/409；整季刷新不缓存，保证管理端手动刷新拿到最新数据 |
+| 搜索 episode | 每页 1 次 `GET /search` | 60s 搜索页缓存（key 含 data_source/keyword/page/page_size）；同 key singleflight 合并；不同 key 进程级并发上限 8、上游超时 10s |
+| 搜索 bangumi | 0~2 次 `GET /search`（每页 100 条，最多前 2 页 200 条）+ 最多 12 次未入库详情 `GET /bangumi/{id}` | 搜索页复用上项缓存/singleflight；本地已入库记录不再补取详情；详情补齐限 12 个 ID、4 并发、单项 5s / 整体 7s |
+| 详情补齐 / source-cover / ensure 详情 | 缓存命中 0；未命中 1 次 `GET /bangumi/{id}` | 共享详情缓存：正缓存 300s、404 负缓存 60s；同 key singleflight 合并并发；详情上游进程级并发闸门 4 |
+| source-cover 封面图片 | 详情缓存命中 0；封面原图/缩略图磁盘缓存命中 0 | 先查详情缓存再决定是否建 source；未入库封面才下载并落盘缓存，下载自身 20s 超时 |
+| 剧集定时刷新 | 活跃每轮 ≤20 部 × 1..3 页（≤60 次）；24h 停更复查每轮 ≤10 部 ×（1 次轻量详情 + 变更时 1..3 页，≤40 次） | 两批独立数量上限；整轮严格串行（并发 1）且每部间 2s 节流，不并发打爆上游 |
+| 详情页/手动剧集刷新 | 首次无本地剧集同步 1 页；已有剧集后台 1..2 页（10 分钟节流）；手动刷新 1..3 页 | `GET /api/bangumi/{id}/episodes?max_page=` 限制 1..50（默认 3） |
+
+搜索页缓存与详情缓存均为进程内短 TTL，不新增数据库表；不实现 429/5xx/超时重试退避。
 
 ## RSS feed 与窗口语义
 
@@ -133,7 +208,11 @@ pnpm dev
 ## 时间处理规范
 
 - 后端统一使用 UTC 时间存储和传输
+- `start_date`/`source_updated_at` 在 JSON 响应中序列化为带 `Z` 的 UTC ISO 8601（如
+  `2027-01-01T00:00:00Z`）；内部仍以 naive UTC 存储/比较，`is_unaired` 判定语义不变。
 - 数据源解析时间后，使用 `app/core/utils.py` 中的工具函数转换：
   - `utc_now()` - 获取当前 UTC 时间
   - `beijing_to_utc(dt)` - 北京时间转 UTC
+  - `parse_utc_datetime(value)` - 蜜柑 API 的无偏移 UTC 时间字符串 -> UTC（不做二次时区转换）
+- 当前番剧季度（`current_anime_season` 与前端 Calendar）统一按北京时间 `Asia/Shanghai` 计算
 - 前端使用 `dayjs.utc(time).local().format()` 转为用户本地时间显示

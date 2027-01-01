@@ -13,7 +13,7 @@ docker compose exec -T db mysql -ubangumi -pbangumi bangumi -e "SQL"
 docker compose exec -T db mysql -ubangumi -pbangumi bangumi -e "SQL"
 ```
 
-> 开发环境把 `docker compose` 换成 `docker compose -f docker-compose.yml -f docker-compose.dev.yml`。
+> 开发/测试容器共享生产数据库：把 `docker compose exec ...` 换成 `docker compose -f docker-compose.yml -f docker-compose.dev.yml exec backend-dev ...`（或 `exec db` 直接连同一个 MySQL）。测试操作会修改生产数据，先备份并避免破坏性 SQL。
 > `-p` 与密码之间无空格（MySQL CLI 限制）。密码取自 `.env` 中的 `DB_PASSWORD`，若已修改请替换命令中的 `bangumi`。
 
 ### 核心 SQL

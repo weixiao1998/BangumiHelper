@@ -26,7 +26,7 @@ export default defineConfig({
   },
   server: {
     host: 'localhost',
-    port: 18001,
+    port: 25173,
     allowedHosts: process.env.VITE_ALLOWED_HOSTS?.split(',') || [],
     proxy: {
       '/api': {

@@ -1,7 +1,8 @@
-# syntax=docker/dockerfile:1
 
 # ---- Dependencies ----
 FROM node:26-alpine AS deps
+
+ENV COREPACK_NPM_REGISTRY=https://registry.npmmirror.com
 
 WORKDIR /app
 
