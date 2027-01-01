@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     # 仅引导配置：启动前所需，改后需 docker compose up -d 重建容器
-    # 运行时可变配置（MIKAN_URL / 蜜柑账号 / 代理 / 注册模式 等）已迁至 DB，由管理 UI 维护
+    # 运行时可变配置（MIKAN_URL / 代理 / 注册模式 等）已迁至 DB，由管理 UI 维护
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -31,6 +31,7 @@ class Settings(BaseSettings):
 
     DATA_DIR: str = "./data"
 
+    SCHEDULER_ENABLED: bool = True
     CALENDAR_REFRESH_INTERVAL: int = 1
     EPISODE_REFRESH_INTERVAL: int = 1
 

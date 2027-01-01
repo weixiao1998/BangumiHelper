@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
+import type { BangumiDetailPayload, SearchMode, SearchResponse } from '@/types'
 
 export const api = axios.create({
   baseURL: '/api',
@@ -23,6 +24,10 @@ api.interceptors.request.use(
 api.interceptors.response.use(
   (response) => response,
   (error) => {
+    // 取消请求（切关键词/模式、刷新时主动 abort）不提示错误
+    if (axios.isCancel(error) || error?.code === 'ERR_CANCELED') {
+      return Promise.reject(error)
+    }
     const isLoginPage = window.location.pathname === '/login' || window.location.pathname === '/register'
     
     if (error.response?.status === 401 && !isLoginPage) {
@@ -45,7 +50,29 @@ export const bangumiApi = {
   getEpisodes: (id: number, maxPage: number = 3) => api.get(`/bangumi/${id}/episodes`, { params: { max_page: maxPage } }),
   // RSS 条目落地页用的单集详情（免认证）
   getEpisode: (id: number) => api.get(`/bangumi/episodes/${id}`),
-  search: (keyword: string, dataSource: string = 'mikan') => api.get('/bangumi/search', { params: { keyword, data_source: dataSource } }),
+  search: (params: {
+    keyword: string
+    mode: SearchMode
+    dataSource?: string
+    page?: number
+    pageSize?: number
+    signal?: AbortSignal
+  }) =>
+    api.get<SearchResponse>('/bangumi/search', {
+      params: {
+        keyword: params.keyword,
+        mode: params.mode,
+        data_source: params.dataSource ?? 'mikan',
+        ...(params.page != null ? { page: params.page } : {}),
+        ...(params.pageSize != null ? { page_size: params.pageSize } : {}),
+      },
+      signal: params.signal,
+    }),
+  ensure: (bangumiId: string, dataSource: string = 'mikan') =>
+    api.post<BangumiDetailPayload>('/bangumi/ensure', {
+      bangumi_id: bangumiId,
+      data_source: dataSource,
+    }),
   refresh: (dataSource: string = 'mikan', year?: number, season?: string) =>
     api.post('/bangumi/refresh', null, { params: { data_source: dataSource, ...(year != null ? { year } : {}), ...(season ? { season } : {}) } }),
   refreshEpisodes: (id: number, dataSource: string = 'mikan') => api.post(`/bangumi/${id}/refresh-episodes`, null, { params: { data_source: dataSource } }),

@@ -1,6 +1,6 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from app.core.utils import beijing_to_utc, current_anime_season
+from app.core.utils import beijing_to_utc, current_anime_season, parse_utc_datetime
 
 
 def test_beijing_to_utc_naive_treated_as_beijing():
@@ -15,6 +15,18 @@ def test_beijing_to_utc_naive_treated_as_beijing():
 def test_beijing_to_utc_aware_passthrough():
     utc = beijing_to_utc(datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC))
     assert utc.hour == 0  # 自带 UTC 时区则直接转
+
+
+def test_parse_utc_datetime_naive_is_utc_without_double_conversion():
+    # 蜜柑 API 的无偏移字符串本身就是 UTC，不能再按北京时间减 8 小时
+    utc = parse_utc_datetime("2026-12-21T12:09:00")
+    assert utc == datetime(2026, 12, 21, 12, 9, 0, tzinfo=UTC)
+    assert utc is not None and utc.utcoffset() == timedelta(0)
+
+    # 带偏移的时间正常转换到 UTC
+    converted = parse_utc_datetime("2026-12-21T20:09:00+08:00")
+    assert converted == datetime(2026, 12, 21, 12, 9, 0, tzinfo=UTC)
+    assert parse_utc_datetime(None) is None
 
 
 def test_current_anime_season_by_month():
@@ -36,3 +48,14 @@ def test_current_anime_season_defaults_to_now():
     year, season = current_anime_season()
     assert year > 2000
     assert season in ("春", "夏", "秋", "冬")
+
+
+def test_current_anime_season_uses_asia_shanghai_not_utc():
+    # 2026-12-31 16:30 UTC = 2027-01-01 00:30 北京时间 → 2027 冬（而不是 UTC 的 2026 秋）
+    assert current_anime_season(datetime(2026, 12, 31, 16, 30, tzinfo=UTC)) == (2027, "冬")
+    # 2027-03-31 16:30 UTC = 2027-04-01 00:30 北京时间 → 春
+    assert current_anime_season(datetime(2027, 3, 31, 16, 30, tzinfo=UTC)) == (2027, "春")
+    # 同一 UTC 日 15:30 = 北京 23:30，仍是冬季
+    assert current_anime_season(datetime(2027, 3, 31, 15, 30, tzinfo=UTC)) == (2027, "冬")
+    # 传入无时区 datetime 按 UTC 解释，与工具链存储口径一致
+    assert current_anime_season(datetime(2026, 12, 31, 16, 30)) == (2027, "冬")

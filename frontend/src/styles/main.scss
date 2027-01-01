@@ -88,6 +88,44 @@ html, body {
   }
 }
 
+// 灰色/未放送卡片：只叠加在需要灰显的卡片上，不改变正常卡片的样式。
+.bangumi-card--gray {
+  filter: grayscale(1);
+  opacity: 0.65;
+
+  &:hover {
+    opacity: 0.8;
+  }
+}
+
+.season-tag {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+
+  .el-tag__content {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.seasons-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--el-color-primary);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 0 2px;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
 .weekday-section {
   margin-bottom: 30px;
 

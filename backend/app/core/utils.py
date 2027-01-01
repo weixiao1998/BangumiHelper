@@ -1,6 +1,11 @@
 from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 BEIJING_TZ = timezone(timedelta(hours=8))
+try:
+    SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:  # pragma: no cover - 无 tzdata 的极简环境兜底
+    SHANGHAI_TZ = BEIJING_TZ
 
 
 def utc_now() -> datetime:
@@ -13,14 +18,34 @@ def beijing_to_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
+def parse_utc_datetime(value: str | datetime | None) -> datetime | None:
+    """解析蜜柑 API 的时间字段为 UTC aware datetime。
+
+    蜜柑 API v1 的 startDate / updatedAt / publishedAt 是 UTC 时间但字符串不带时区偏移，
+    因此无偏移字符串必须直接按 UTC 解释；不能再按北京时间做一次 +8/-8 转换。
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 def current_anime_season(now: datetime | None = None) -> tuple[int, str]:
-    """根据当前月份推算正在播放的季度，返回 (year, 春/夏/秋/冬)。
+    """根据北京时间推算正在播放的季度，返回 (year, 春/夏/秋/冬)。
 
     动画季度按放送起始月划分：
       1-3 月 冬季（冬），4-6 月 春季（春），7-9 月 夏季（夏），10-12 月 秋季（秋）。
+    前后端统一以 Asia/Shanghai 的月份/年份为准，避免 UTC 月初与北京时间相差 8 小时
+    导致 12 月 31 日 UTC 傍晚被错误判断为上一年秋季。
+    ``now`` 省略时取当前 UTC 时间；传入无时区 datetime 时按 UTC 解释。
     """
     now = now or utc_now()
-    month = now.month
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+    shanghai_now = now.astimezone(SHANGHAI_TZ)
+    month = shanghai_now.month
     if month in (1, 2, 3):
         season = "冬"
     elif month in (4, 5, 6):
@@ -29,4 +54,4 @@ def current_anime_season(now: datetime | None = None) -> tuple[int, str]:
         season = "夏"
     else:
         season = "秋"
-    return now.year, season
+    return shanghai_now.year, season
