@@ -41,14 +41,45 @@
         <el-card>
           <el-form label-width="100px">
             <el-form-item label="数据源">
-              <el-select v-model="dataSource" style="width: 200px">
+              <el-select v-model="dataSource" :disabled="refreshLoading" style="width: 200px">
                 <el-option label="蜜柑计划" value="mikan" />
               </el-select>
             </el-form-item>
+            <el-form-item label="年份">
+              <el-select
+                v-model="refreshYear"
+                :disabled="refreshLoading"
+                style="width: 200px"
+                @change="clearRefreshStatus"
+              >
+                <el-option v-for="y in refreshYearOptions" :key="y" :label="`${y} 年`" :value="y" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="季度">
+              <el-select
+                v-model="refreshSeason"
+                :disabled="refreshLoading"
+                style="width: 200px"
+                @change="clearRefreshStatus"
+              >
+                <el-option v-for="s in seasonOptions" :key="s.value" :label="s.label" :value="s.value" />
+              </el-select>
+            </el-form-item>
             <el-form-item>
-              <el-button type="primary" :loading="refreshLoading" @click="handleRefresh">刷新番剧列表</el-button>
+              <el-button type="primary" :loading="refreshLoading" :disabled="refreshLoading" @click="handleRefresh">
+                刷新该季度番剧
+              </el-button>
+              <span v-if="refreshLoading" class="refresh-hint">正在拉取季度列表并入库，请稍候…</span>
             </el-form-item>
           </el-form>
+          <el-alert
+            v-if="refreshStatus"
+            :type="refreshStatus.type"
+            :title="refreshStatus.message"
+            show-icon
+            :closable="false"
+            style="margin-top: 12px"
+          />
         </el-card>
       </el-tab-pane>
 
@@ -124,6 +155,16 @@ const userStore = useUserStore()
 const activeTab = ref('profile')
 const dataSource = ref('mikan')
 const refreshLoading = ref(false)
+const refreshStatus = ref<{ type: 'success' | 'error'; message: string } | null>(null)
+const refreshYear = ref(getShanghaiYear())
+const refreshSeason = ref(currentShanghaiSeason())
+const refreshYearOptions = buildRefreshYearOptions()
+const seasonOptions = [
+  { value: '春', label: '春季' },
+  { value: '夏', label: '夏季' },
+  { value: '秋', label: '秋季' },
+  { value: '冬', label: '冬季' },
+]
 const passwordLoading = ref(false)
 const rssTokenLoading = ref(false)
 const passwordFormRef = ref<FormInstance>()
@@ -177,13 +218,57 @@ async function handleChangePassword() {
 }
 
 async function handleRefresh() {
+  if (refreshLoading.value) return
   refreshLoading.value = true
+  refreshStatus.value = null
   try {
-    await bangumiApi.refresh(dataSource.value)
-    ElMessage.success('番剧列表刷新成功')
+    const response = await bangumiApi.refresh(dataSource.value, refreshYear.value, refreshSeason.value)
+    const message = response.data?.message || '番剧列表刷新成功'
+    refreshStatus.value = { type: 'success', message }
+    ElMessage.success(message)
+  } catch {
+    // 错误详情已由 axios 拦截器提示；这里保留可重试状态，按钮在 finally 中恢复可点击
+    refreshStatus.value = { type: 'error', message: '刷新失败，请稍后点击按钮重试' }
   } finally {
     refreshLoading.value = false
   }
+}
+
+function clearRefreshStatus() {
+  refreshStatus.value = null
+}
+
+// 与后端 current_anime_season 一致：默认选中北京时间当前年份与季度。
+function getShanghaiDateParts() {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(new Date())
+  const values: Record<string, string> = {}
+  for (const part of parts) {
+    if (part.type !== 'literal') values[part.type] = part.value
+  }
+  return { year: Number(values.year), month: Number(values.month) }
+}
+
+function getShanghaiYear(): number {
+  return getShanghaiDateParts().year
+}
+
+function currentShanghaiSeason(): string {
+  const { month } = getShanghaiDateParts()
+  if (month >= 1 && month <= 3) return '冬'
+  if (month >= 4 && month <= 6) return '春'
+  if (month >= 7 && month <= 9) return '夏'
+  return '秋'
+}
+
+function buildRefreshYearOptions(): number[] {
+  const now = getShanghaiYear()
+  const years: number[] = []
+  for (let y = now; y >= 1970; y--) years.push(y)
+  return years
 }
 
 function buildUserRssUrl(token: string) {
@@ -290,5 +375,10 @@ watch(() => userStore.isAdmin, (isAdmin) => {
   }
 }
 
+.refresh-hint {
+  margin-left: 12px;
+  color: #909399;
+  font-size: 13px;
+}
 
 </style>

@@ -407,6 +407,14 @@ class MessageResponse(BaseModel):
     success: bool = True
 
 
+class BangumiRefreshResponse(MessageResponse):
+    """管理员手动刷新番剧列表的结果（按季度刷新时返回该季度入库数量）。"""
+
+    count: int = 0
+    year: int | None = None
+    season: str | None = None
+
+
 class InviteCodeCreate(BaseModel):
     max_uses: int = 1
     expires_days: int | None = None

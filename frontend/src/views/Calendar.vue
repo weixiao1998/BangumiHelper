@@ -12,7 +12,13 @@
         <el-select v-model="season" placeholder="季度" style="width: 110px" @change="fetchCalendar">
           <el-option v-for="s in seasonOptions" :key="s.value" :label="s.label" :value="s.value" />
         </el-select>
-        <el-button v-if="userStore.isAdmin" type="primary" :loading="refreshing" @click="refreshCalendar">
+        <el-button
+          v-if="userStore.isAdmin"
+          type="primary"
+          :loading="refreshing"
+          :disabled="refreshing"
+          @click="refreshCalendar"
+        >
           刷新列表
         </el-button>
       </div>
@@ -263,10 +269,11 @@ async function fetchCalendar() {
 }
 
 async function refreshCalendar() {
+  if (refreshing.value) return
   refreshing.value = true
   try {
-    await bangumiApi.refresh(dataSource.value, year.value, season.value)
-    ElMessage.success('刷新成功')
+    const response = await bangumiApi.refresh(dataSource.value, year.value, season.value)
+    ElMessage.success(response.data?.message || '刷新成功')
     await fetchCalendar()
   } catch {
     // Error handled by interceptor

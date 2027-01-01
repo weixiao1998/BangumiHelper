@@ -37,3 +37,39 @@ class FilterMode:
     @classmethod
     def is_valid(cls, mode: str) -> bool:
         return mode in cls.ALL_MODES
+
+
+class AnimeSeason:
+    """动画季度（与蜜柑 API 的 season 参数一致）。"""
+
+    SPRING = "春"
+    SUMMER = "夏"
+    AUTUMN = "秋"
+    WINTER = "冬"
+
+    ALL_SEASONS = (SPRING, SUMMER, AUTUMN, WINTER)
+
+    # 手动按季度刷新时的合理年份范围：避免明显错误参数打到上游 API。
+    MIN_YEAR = 1970
+    # 允许刷新当前北京时间年份之后的少量未来季度（数据源可能提前录入下一季）。
+    MAX_YEAR_AHEAD = 2
+
+    @classmethod
+    def is_valid_season(cls, season: str | None) -> bool:
+        return season in cls.ALL_SEASONS
+
+    @classmethod
+    def is_valid_year(cls, year: int | None) -> bool:
+        if not isinstance(year, int) or isinstance(year, bool):
+            return False
+        from app.core.utils import current_anime_season
+
+        current_year, _ = current_anime_season()
+        return cls.MIN_YEAR <= year <= current_year + cls.MAX_YEAR_AHEAD
+
+    @classmethod
+    def year_range(cls) -> tuple[int, int]:
+        from app.core.utils import current_anime_season
+
+        current_year, _ = current_anime_season()
+        return cls.MIN_YEAR, current_year + cls.MAX_YEAR_AHEAD

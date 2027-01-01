@@ -95,6 +95,8 @@ pnpm dev
    - `fetch_single_bangumi` - 获取单个番剧详情
    - `fetch_episode_of_bangumi` - 获取番剧剧集列表
    - `search_by_keyword` - 按关键词搜索
+   - 可选覆盖 `fetch_bangumi_update_signal`（默认复用 `fetch_single_bangumi` 的
+     `updatedAt`/`source_updated_at`）——停更番定期复查时只调用它判断是否有更新，不拉全量剧集
 3. 时间解析：使用 `beijing_to_utc()` 将数据源时间转为 UTC（如果数据源是北京时间）
    - 蜜柑公开 API v1 的 `startDate`/`updatedAt`/`publishedAt` 是不带偏移的 **UTC** 字符串，
      必须用 `parse_utc_datetime()` 直接按 UTC 解析，不能再套 `beijing_to_utc()`；
@@ -110,6 +112,16 @@ pnpm dev
    bash migrate.sh upgrade
    ```
 6. 更新 `schemas/schemas.py` 如需新 schema
+
+## 番剧/剧集刷新
+
+- 手动季度刷新：`POST /api/bangumi/refresh?year=YYYY&season=春|夏|秋|冬`（管理员专用；`year`/`season`
+  要么同时提供、要么都不提供以兼容全量刷新；`AnimeSeason` 校验季节与年份范围）。与定时日历刷新共用进程内
+  `calendar_refresh_lock`，同一时间只允许一个日历刷新在跑，冲突时接口返回 409。
+- 剧集定时刷新：活跃番剧按自适应间隔（1h–12h）每轮最多刷新 20 个；停更（最近一集 >15 天）不是永久跳过，
+  而是每 24h 复查（每轮最多 10 个）并先请求轻量更新信号。仅当上游 `updatedAt` 与本地
+  `source_updated_at` 不同、本地时间戳晚于 `last_episode_check_at` 或本地无剧集时才拉取剧集；
+  无变化只记录检查结果，异常回滚且不推进检查时间（不做 429/5xx/超时退避）。
 
 ## RSS feed 与窗口语义
 

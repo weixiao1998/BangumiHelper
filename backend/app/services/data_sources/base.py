@@ -68,6 +68,18 @@ class BangumiInfo:
             self.seasons = []
 
 
+@dataclass
+class BangumiUpdateSignal:
+    """轻量更新信号：只用于判断是否需要重新拉取某番剧的剧集。
+
+    优先使用详情接口的 updatedAt（映射到 ``source_updated_at``），避免为了确认
+    “有没有新集”而先把全量剧集列表抓一遍。``None`` 表示该数据源/该条目没有可用
+    的更新时间信号。
+    """
+
+    updated_at: datetime | None = None
+
+
 def normalize_season_entries(
     raw, fallback_year: int | None = None, fallback_season: str | None = None
 ) -> list[tuple[int, str]]:
@@ -166,6 +178,17 @@ class BaseDataSource(ABC):
             await session.rollback()
             result = await session.execute(select(Bangumi).where(Bangumi.keyword == info.keyword))
             return result.scalar_one_or_none()
+
+    async def fetch_bangumi_update_signal(self, bangumi_id: str) -> BangumiUpdateSignal | None:
+        """获取番剧的轻量更新信号（默认复用详情接口，不拉取剧集列表）。
+
+        返回 ``None`` 表示数据源明确查不到该条目（如 404）；网络/超时/非 2xx 仍按
+        现有约定抛 ``DataSourceError``，由调用方保留本地数据并等待下轮复查。
+        """
+        info = await self.fetch_single_bangumi(bangumi_id)
+        if info is None:
+            return None
+        return BangumiUpdateSignal(updated_at=info.source_updated_at)
 
     async def fetch_and_save_bangumi(
         self, session: AsyncSession, year: int | None = None, season: str | None = None
