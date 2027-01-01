@@ -5,6 +5,10 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+class DataSourceError(RuntimeError):
+    """外部数据源请求失败（网络/超时/非 2xx/响应格式异常）。"""
+
+
 @dataclass
 class EpisodeInfo:
     title: str
@@ -29,10 +33,56 @@ class BangumiInfo:
     year: int | None = None
     season: str | None = None
     episodes: list[EpisodeInfo] = None
+    # API 返回的完整季度历史（year, season 元组），用于多对多关联的全量幂等入库
+    seasons: list[tuple[int, str]] | None = None
+    start_date: datetime | None = None
+    source_updated_at: datetime | None = None
+    # None=旧数据/数据源未提供，True=源站 updatedAt 为空（暂无资源），False=有资源
+    is_gray: bool | None = None
 
     def __post_init__(self):
         if self.episodes is None:
             self.episodes = []
+        if self.seasons is None:
+            self.seasons = []
+
+
+def normalize_season_entries(
+    raw, fallback_year: int | None = None, fallback_season: str | None = None
+) -> list[tuple[int, str]]:
+    """把 API/数据源的 seasons 归一化为去重后的 (year, season) 列表。"""
+    entries = raw or []
+    if not entries and fallback_year is not None and fallback_season is not None:
+        entries = [(fallback_year, fallback_season)]
+    pairs: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for entry in entries:
+        if isinstance(entry, dict):
+            year, season = entry.get("year"), entry.get("season")
+        elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
+            year, season = entry[0], entry[1]
+        else:
+            continue
+        try:
+            year_int = int(year)
+        except (TypeError, ValueError):
+            continue
+        season_name = str(season).strip() if season is not None else ""
+        if not season_name:
+            continue
+        key = (year_int, season_name)
+        if key not in seen:
+            seen.add(key)
+            pairs.append(key)
+    return pairs
+
+
+def normalize_season_pairs(info: BangumiInfo) -> list[tuple[int, str]]:
+    """把 BangumiInfo.seasons 归一化；未提供完整 seasons 时回退到单个 year/season。
+
+    兼容 dict/元组输入（兼容旧数据源/旧测试构造方式）。不做任何删除。
+    """
+    return normalize_season_entries(info.seasons, info.year, info.season)
 
 
 @dataclass
@@ -70,10 +120,17 @@ class BaseDataSource(ABC):
         from app.models.models import Bangumi, BangumiSeason
 
         bangumi_list = await self.fetch_bangumi_calendar(year=year, season=season)
+        if not bangumi_list:
+            return bangumi_list
 
+        # 批量预查已有番剧，避免逐条 SELECT（N+1）
+        keywords = list(dict.fromkeys(info.keyword for info in bangumi_list))
+        existing_result = await session.execute(select(Bangumi).where(Bangumi.keyword.in_(keywords)))
+        existing_by_keyword = {b.keyword: b for b in existing_result.scalars().all()}
+
+        added_new = False
         for bangumi_info in bangumi_list:
-            existing = await session.execute(select(Bangumi).where(Bangumi.keyword == bangumi_info.keyword))
-            bangumi = existing.scalar_one_or_none()
+            bangumi = existing_by_keyword.get(bangumi_info.keyword)
             if bangumi is None:
                 bangumi = Bangumi(
                     name=bangumi_info.name,
@@ -84,9 +141,13 @@ class BaseDataSource(ABC):
                     data_source=bangumi_info.data_source,
                     subtitle_groups=bangumi_info.subtitle_groups,
                     description=bangumi_info.description,
+                    start_date=bangumi_info.start_date,
+                    source_updated_at=bangumi_info.source_updated_at,
+                    is_gray=bangumi_info.is_gray,
                 )
                 session.add(bangumi)
-                await session.flush()  # 取得 bangumi.id
+                existing_by_keyword[bangumi_info.keyword] = bangumi
+                added_new = True
             else:
                 # 重新抓取时刷新已有番剧元信息：周几/类别可能已修正（如 OVA/剧场版），标题/封面也可能变化。
                 bangumi.update_time = bangumi_info.update_time
@@ -94,20 +155,45 @@ class BaseDataSource(ABC):
                     bangumi.name = bangumi_info.name
                 if bangumi_info.cover:
                     bangumi.cover = bangumi_info.cover
+                if bangumi_info.description:
+                    bangumi.description = bangumi_info.description
+                if bangumi_info.subtitle_groups:
+                    bangumi.subtitle_groups = bangumi_info.subtitle_groups
+                if bangumi_info.start_date is not None:
+                    bangumi.start_date = bangumi_info.start_date
+                # 数据源明确提供灰卡状态时再更新；updatedAt 为空也要显式写回 None
+                if bangumi_info.is_gray is not None:
+                    bangumi.is_gray = bangumi_info.is_gray
+                    bangumi.source_updated_at = bangumi_info.source_updated_at
 
-            # 记录番剧 ↔ 季度 的多对多关联（同季度已存在则不重复写入）
-            if bangumi_info.year is not None and bangumi_info.season is not None:
-                season_exists = await session.execute(
-                    select(BangumiSeason).where(
-                        BangumiSeason.bangumi_id == bangumi.id,
-                        BangumiSeason.year == bangumi_info.year,
-                        BangumiSeason.season == bangumi_info.season,
-                    )
+        if added_new:
+            await session.flush()  # 批量取得新番剧的 id
+
+        # 全量记录 API 返回的完整 seasons：按 (bangumi_id, year, season) 一次性预查并幂等补缺，
+        # 不删除旧关联（历史数据可能被 API 截断/修正，旧关联仅影响日历筛选与标签）。
+        desired_seasons: set[tuple[int, int, str]] = set()
+        bangumi_ids: set[int] = set()
+        for bangumi_info in bangumi_list:
+            bangumi = existing_by_keyword[bangumi_info.keyword]
+            bangumi_ids.add(bangumi.id)
+            for season_year, season_name in normalize_season_pairs(bangumi_info):
+                desired_seasons.add((bangumi.id, season_year, season_name))
+
+        if desired_seasons:
+            existing_seasons_result = await session.execute(
+                select(BangumiSeason).where(BangumiSeason.bangumi_id.in_(bangumi_ids))
+            )
+            existing_seasons = {
+                (row.bangumi_id, row.year, row.season) for row in existing_seasons_result.scalars().all()
+            }
+            missing_seasons = sorted(desired_seasons - existing_seasons)
+            if missing_seasons:
+                session.add_all(
+                    [
+                        BangumiSeason(bangumi_id=bangumi_id, year=season_year, season=season_name)
+                        for bangumi_id, season_year, season_name in missing_seasons
+                    ]
                 )
-                if not season_exists.scalar_one_or_none():
-                    session.add(
-                        BangumiSeason(bangumi_id=bangumi.id, year=bangumi_info.year, season=bangumi_info.season)
-                    )
 
         await session.commit()
         return bangumi_list

@@ -111,6 +111,9 @@ async def get_calendar(
             data_source=bangumi.data_source,
             subtitle_groups=bangumi.subtitle_groups,
             description=bangumi.description,
+            start_date=bangumi.start_date,
+            source_updated_at=bangumi.source_updated_at,
+            is_gray=bangumi.is_gray,
             is_subscribed=bangumi.id in subscribed_bangumi_ids,
             seasons=[f"{s.year} {s.season}" for s in bangumi.seasons],
         )
@@ -132,7 +135,10 @@ async def search_bangumi(
     current_user: User = Depends(get_current_active_user),
 ):
     source = await get_data_source(data_source)
-    results = await source.search_by_keyword(keyword)
+    try:
+        results = await source.search_by_keyword(keyword)
+    finally:
+        await source.close()
 
     return [
         SearchResult(
@@ -160,7 +166,10 @@ async def refresh_bangumi_list(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要管理员权限")
 
     source = await get_data_source(data_source)
-    await source.fetch_and_save_bangumi(session, year=year, season=season)
+    try:
+        await source.fetch_and_save_bangumi(session, year=year, season=season)
+    finally:
+        await source.close()
 
     return MessageResponse(message="番剧列表刷新成功")
 
@@ -222,43 +231,47 @@ async def get_bangumi_detail(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="番剧不存在")
 
     source = await get_data_source(data_source)
+    try:
+        # 判断是否需要拉取新剧集：距上次剧集检查 ≥ 10 分钟才拉，避免每次都拉
+        last_check = bangumi.last_episode_check_at
+        if last_check is not None and last_check.tzinfo is None:
+            last_check = last_check.replace(tzinfo=UTC)
+        needs_refresh = last_check is None or (
+            utc_now() - last_check
+        ).total_seconds() >= _DETAIL_EPISODE_REFRESH_INTERVAL
 
-    # 判断是否需要拉取新剧集：距上次剧集检查 ≥ 10 分钟才拉，避免每次都拉
-    last_check = bangumi.last_episode_check_at
-    if last_check is not None and last_check.tzinfo is None:
-        last_check = last_check.replace(tzinfo=UTC)
-    needs_refresh = last_check is None or (utc_now() - last_check).total_seconds() >= _DETAIL_EPISODE_REFRESH_INTERVAL
+        if not bangumi.episodes:
+            # 首次（无剧集记录）：同步拉一次，保证详情页有数据；并记录检查时间
+            episode_infos = await source.fetch_episode_of_bangumi(bangumi.keyword, max_page=1)
 
-    if not bangumi.episodes:
-        # 首次（无剧集记录）：同步拉一次，保证详情页有数据；并记录检查时间
-        episode_infos = await source.fetch_episode_of_bangumi(bangumi.keyword, max_page=1)
+            for info in episode_infos:
+                episode = Episode(
+                    bangumi_id=bangumi.id,
+                    title=info.title,
+                    episode_number=info.episode_number,
+                    torrent_url=info.torrent_url,
+                    magnet_url=info.magnet_url,
+                    file_size=info.file_size,
+                    subtitle_group=info.subtitle_group,
+                    publish_time=info.publish_time,
+                )
+                session.add(episode)
 
-        for info in episode_infos:
-            episode = Episode(
-                bangumi_id=bangumi.id,
-                title=info.title,
-                episode_number=info.episode_number,
-                torrent_url=info.torrent_url,
-                magnet_url=info.magnet_url,
-                file_size=info.file_size,
-                subtitle_group=info.subtitle_group,
-                publish_time=info.publish_time,
-            )
-            session.add(episode)
-
-        bangumi.last_episode_check_at = utc_now()
-        await session.commit()
-        await session.refresh(bangumi, ["episodes"])
-    elif needs_refresh:
-        # 已有剧集且距上次检查 ≥ 10 分钟：后台异步刷新，不阻塞响应
-        background_tasks.add_task(_background_refresh_episodes, bangumi.id, data_source)
-
-    if not bangumi.subtitle_groups:
-        bangumi_info = await source.fetch_single_bangumi(bangumi.keyword)
-        if bangumi_info and bangumi_info.subtitle_groups:
-            bangumi.subtitle_groups = bangumi_info.subtitle_groups
+            bangumi.last_episode_check_at = utc_now()
             await session.commit()
-            await session.refresh(bangumi)
+            await session.refresh(bangumi, ["episodes"])
+        elif needs_refresh:
+            # 已有剧集且距上次检查 ≥ 10 分钟：后台异步刷新，不阻塞响应
+            background_tasks.add_task(_background_refresh_episodes, bangumi.id, data_source)
+
+        if not bangumi.subtitle_groups:
+            bangumi_info = await source.fetch_single_bangumi(bangumi.keyword)
+            if bangumi_info and bangumi_info.subtitle_groups:
+                bangumi.subtitle_groups = bangumi_info.subtitle_groups
+                await session.commit()
+                await session.refresh(bangumi)
+    finally:
+        await source.close()
 
     return bangumi
 
@@ -297,40 +310,43 @@ async def refresh_bangumi_episodes(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="番剧不存在")
 
     source = await get_data_source(data_source)
-    episode_infos = await source.fetch_episode_of_bangumi(bangumi.keyword, max_page=3)
+    try:
+        episode_infos = await source.fetch_episode_of_bangumi(bangumi.keyword, max_page=3)
 
-    existing_episodes = {ep.title: ep for ep in bangumi.episodes}
-    updated_count = 0
-    added_count = 0
+        existing_episodes = {ep.title: ep for ep in bangumi.episodes}
+        updated_count = 0
+        added_count = 0
 
-    for info in episode_infos:
-        if info.title in existing_episodes:
-            ep = existing_episodes[info.title]
-            if not ep.torrent_url and info.torrent_url:
-                ep.torrent_url = info.torrent_url
-                updated_count += 1
-            if not ep.magnet_url and info.magnet_url:
-                ep.magnet_url = info.magnet_url
-        else:
-            episode = Episode(
-                bangumi_id=bangumi.id,
-                title=info.title,
-                episode_number=info.episode_number,
-                torrent_url=info.torrent_url,
-                magnet_url=info.magnet_url,
-                file_size=info.file_size,
-                subtitle_group=info.subtitle_group,
-                publish_time=info.publish_time,
-            )
-            session.add(episode)
-            added_count += 1
+        for info in episode_infos:
+            if info.title in existing_episodes:
+                ep = existing_episodes[info.title]
+                if not ep.torrent_url and info.torrent_url:
+                    ep.torrent_url = info.torrent_url
+                    updated_count += 1
+                if not ep.magnet_url and info.magnet_url:
+                    ep.magnet_url = info.magnet_url
+            else:
+                episode = Episode(
+                    bangumi_id=bangumi.id,
+                    title=info.title,
+                    episode_number=info.episode_number,
+                    torrent_url=info.torrent_url,
+                    magnet_url=info.magnet_url,
+                    file_size=info.file_size,
+                    subtitle_group=info.subtitle_group,
+                    publish_time=info.publish_time,
+                )
+                session.add(episode)
+                added_count += 1
 
-    if not bangumi.subtitle_groups:
-        bangumi_info = await source.fetch_single_bangumi(bangumi.keyword)
-        if bangumi_info and bangumi_info.subtitle_groups:
-            bangumi.subtitle_groups = bangumi_info.subtitle_groups
+        if not bangumi.subtitle_groups:
+            bangumi_info = await source.fetch_single_bangumi(bangumi.keyword)
+            if bangumi_info and bangumi_info.subtitle_groups:
+                bangumi.subtitle_groups = bangumi_info.subtitle_groups
 
-    await session.commit()
+        await session.commit()
+    finally:
+        await source.close()
 
     return MessageResponse(message=f"剧集刷新成功，新增 {added_count} 集，更新 {updated_count} 集")
 
@@ -350,7 +366,10 @@ async def get_bangumi_episodes(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="番剧不存在")
 
     source = await get_data_source(data_source)
-    episodes = await source.fetch_episode_of_bangumi(bangumi.keyword, max_page=max_page)
+    try:
+        episodes = await source.fetch_episode_of_bangumi(bangumi.keyword, max_page=max_page)
+    finally:
+        await source.close()
 
     return [
         SearchResult(

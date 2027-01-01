@@ -1,12 +1,18 @@
 import re
-from datetime import datetime
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import aiohttp
-from bs4 import BeautifulSoup
 
-from app.core.utils import beijing_to_utc
-from app.services.data_sources.base import BangumiInfo, BaseDataSource, EpisodeInfo
+from app.core.utils import parse_utc_datetime
+from app.services.data_sources.base import (
+    BangumiInfo,
+    BaseDataSource,
+    DataSourceError,
+    EpisodeInfo,
+    normalize_season_entries,
+)
+
+API_PAGE_SIZE = 100
 
 CN_WEEK_MAP = {
     "星期日": "Sun",
@@ -20,16 +26,15 @@ CN_WEEK_MAP = {
     "OVA": "OVA",
 }
 
-DAY_OF_WEEK_MAP = {
-    0: "星期日",
-    1: "星期一",
-    2: "星期二",
-    3: "星期三",
-    4: "星期四",
-    5: "星期五",
-    6: "星期六",
-    7: "剧场版",
-    8: "OVA",
+_SIZE_PATTERN = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]?i?B)\s*$", re.IGNORECASE)
+_SIZE_MULTIPLIERS = {
+    "B": 1,
+    "KB": 1024,
+    "MB": 1024**2,
+    "GB": 1024**3,
+    "TB": 1024**4,
+    "PB": 1024**5,
+    "EB": 1024**6,
 }
 
 
@@ -57,11 +62,45 @@ def parse_episode_number(title: str) -> int:
     return 0
 
 
+def map_update_time(content_type: str | None, day_of_week: str | None) -> str:
+    """把蜜柑 type/dayOfWeek 映射为前端日历分组键。
+
+    TV 按 dayOfWeek 分到星期；剧场版/OVA/WEB 各自独立分组（Movie/OVA/WEB），
+    不再被旧 HTML 的 dayOfWeek 字段混淆（API 的剧场版 dayOfWeek 仍是星期日）。
+    """
+    type_lower = (content_type or "").strip().lower()
+    if type_lower in ("剧场版", "movie"):
+        return "Movie"
+    if type_lower == "ova":
+        return "OVA"
+    if type_lower == "web":
+        return "WEB"
+    return CN_WEEK_MAP.get((day_of_week or "").strip(), "Unknown")
+
+
+def parse_size_bytes(value: str | int | float | None) -> float | None:
+    """把 API 的 size 字符串（如 9.6GB / 234.8MB）解析为字节数。"""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    match = _SIZE_PATTERN.match(str(value))
+    if not match:
+        return None
+    multiplier = _SIZE_MULTIPLIERS.get(match.group(2).upper().replace("I", ""))
+    if multiplier is None:
+        return None
+    return float(match.group(1)) * multiplier
+
+
 class MikanDataSource(BaseDataSource):
     def __init__(self, cfg):
         super().__init__(cfg)
-        self.base_url = cfg.mikan_url.rstrip("/")
-        self.login_url = f"{self.base_url}/Account/Login"
+        site_base = (cfg.mikan_url or "https://mikanani.me").rstrip("/")
+        if site_base.endswith("/api/v1"):
+            site_base = site_base[: -len("/api/v1")]
+        self.base_url = site_base
+        self.api_base_url = f"{self.base_url}/api/v1"
         self._session: aiohttp.ClientSession | None = None
 
     @property
@@ -74,256 +113,178 @@ class MikanDataSource(BaseDataSource):
             )
         return self._session
 
-    async def _login(self):
-        if not self.cfg.mikan_username or not self.cfg.mikan_password:
-            return
+    async def _get_json(
+        self, path: str, params: dict | None = None, *, allow_404: bool = False
+    ) -> dict | None:
+        url = f"{self.api_base_url}/{path.lstrip('/')}"
+        try:
+            async with self.session.get(url, params=params) as response:
+                status_code = response.status
+                if status_code == 404 and allow_404:
+                    return None
+                if status_code < 200 or status_code >= 300:
+                    body = await response.text()
+                    snippet = (body or "").strip().replace("\n", " ")[:200]
+                    detail = f" - {snippet}" if snippet else ""
+                    raise DataSourceError(f"蜜柑 API 请求失败（HTTP {status_code}）: {url}{detail}")
+                try:
+                    data = await response.json(content_type=None)
+                except (ValueError, aiohttp.ContentTypeError) as exc:
+                    raise DataSourceError(f"蜜柑 API 响应不是有效 JSON: {url}") from exc
+                if not isinstance(data, dict):
+                    raise DataSourceError(f"蜜柑 API 响应格式异常: {url}")
+                return data
+        except DataSourceError:
+            raise
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise DataSourceError(f"蜜柑 API 网络请求失败: {exc}") from exc
 
-        async with self.session.get(self.login_url) as response:
-            text = await response.text()
-            soup = BeautifulSoup(text, "lxml")
-            token_input = soup.find("input", attrs={"name": "__RequestVerificationToken"})
+    async def _get_paginated(
+        self, path: str, params: dict | None = None, *, max_pages: int | None = None
+    ) -> list[dict]:
+        """按 page/pageSize/hasMore 取完分页结果并按 id 去重。
 
-            if not token_input:
-                return
+        蜜柑季度接口通常一次返回整季（hasMore=false），此循环兼容未来/其他部署
+        真正分页返回的情况；搜索保持单独只取 page=1、pageSize=100。
+        """
+        items: list[dict] = []
+        seen: set[tuple] = set()
+        page = 1
+        while max_pages is None or page <= max_pages:
+            query = dict(params or {})
+            query["page"] = page
+            query["pageSize"] = API_PAGE_SIZE
+            data = await self._get_json(path, query)
+            page_items = data.get("items") if data else None
+            if not isinstance(page_items, list):
+                page_items = []
 
-            token = token_input.get("value")
+            added = False
+            for item in page_items:
+                if not isinstance(item, dict):
+                    continue
+                item_id = item.get("id")
+                key = ("id", str(item_id)) if item_id is not None else ("item", len(items), page)
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append(item)
+                added = True
 
-        await self.session.post(
-            self.login_url,
-            data={
-                "UserName": self.cfg.mikan_username,
-                "Password": self.cfg.mikan_password,
-                "__RequestVerificationToken": token,
-            },
-            headers={"Referer": self.login_url},
-        )
+            if not data or not data.get("hasMore") or not page_items or not added:
+                break
+            page += 1
+        return items
 
-    async def _get_page(self, url: str, params: dict = None) -> str:
-        async with self.session.get(url, params=params) as response:
-            text = await response.text()
-            if "退出" not in text and self.cfg.mikan_username:
-                await self._login()
-                async with self.session.get(url, params=params) as resp:
-                    text = await resp.text()
-            return text
-
-    async def fetch_bangumi_calendar(self, year: int | None = None, season: str | None = None) -> list[BangumiInfo]:
-        # 指定年份+季度时，请求蜜柑的「按星期排版的季节目录」接口；否则抓默认（当前季）首页。
-        if year is not None and season is not None:
-            url = f"{self.base_url}/Home/BangumiCoverFlowByDayOfWeek"
-            params = {"year": year, "seasonStr": season}
-        else:
-            url = self.base_url
-            params = None
-
-        html = await self._get_page(url, params)
-        soup = BeautifulSoup(html, "lxml")
-
-        bangumi_list = []
-
-        for day_num in range(0, 9):
-            day_container = soup.find("div", attrs={"class": "sk-bangumi", "data-dayofweek": str(day_num)})
-            if not day_container:
-                continue
-
-            weekday = CN_WEEK_MAP.get(DAY_OF_WEEK_MAP.get(day_num, "Unknown"), "Unknown")
-
-            for item in day_container.find_all("li"):
-                link = item.find("a")
-                span = item.find("span")
-
-                if link and span:
-                    name = link.get("title", "")
-                    href = link.get("href", "")
-                    bangumi_id = href.split("/")[-1] if href else ""
-                    cover = urljoin(self.base_url, span.get("data-src", ""))
-
-                    if name and bangumi_id:
-                        bangumi_list.append(
-                            BangumiInfo(
-                                name=name,
-                                keyword=bangumi_id,
-                                cover=cover.split("?")[0],
-                                update_time=weekday,
-                                data_source="mikan",
-                                year=year,
-                                season=season,
-                            )
-                        )
-
-        return bangumi_list
-
-    async def fetch_single_bangumi(self, bangumi_id: str) -> BangumiInfo | None:
-        url = f"{self.base_url}/Home/Bangumi/{bangumi_id}"
-        html = await self._get_page(url)
-        soup = BeautifulSoup(html, "lxml")
-
-        left_container = soup.select_one("div.pull-left.leftbar-container")
-        if not left_container:
+    def _parse_bangumi_info(
+        self,
+        item: dict,
+        *,
+        fallback_year: int | None = None,
+        fallback_season: str | None = None,
+    ) -> BangumiInfo | None:
+        bangumi_id = str(item.get("id") or "").strip()
+        name = str(item.get("title") or "").strip()
+        if not bangumi_id or not name:
             return None
 
-        title_elem = left_container.find("p", class_="bangumi-title")
-        if not title_elem:
-            return None
-
-        name = title_elem.text.strip()
-
-        day_elem = title_elem.find_next_sibling("p", class_="bangumi-info")
-        update_time = "Unknown"
-        if day_elem:
-            day_text = day_elem.text.strip()
-            for cn_day, en_day in CN_WEEK_MAP.items():
-                if cn_day in day_text:
-                    update_time = en_day
-                    break
-
-        subtitle_groups = []
-        nav = soup.find("div", class_="leftbar-nav")
-        if nav:
-            for li in nav.find_all("li"):
-                a = li.find("a")
-                if a:
-                    sub_id = a.get("data-anchor", "")[1:]
-                    sub_name = a.text.strip()
-                    if sub_id and sub_name:
-                        subtitle_groups.append(f"{sub_id}:{sub_name}")
-
-        subtitle_group_map = {}
-        for sg in subtitle_groups:
-            if ":" in sg:
-                sub_id, sub_name = sg.split(":", 1)
-                subtitle_group_map[sub_id] = sub_name
-
-        episodes = await self._parse_episodes(html, bangumi_id, subtitle_group_map)
+        cover_value = item.get("coverUrl") or item.get("cover")
+        cover = urljoin(f"{self.base_url}/", str(cover_value)) if cover_value else None
+        updated_at = parse_utc_datetime(item.get("updatedAt"))
+        start_date = parse_utc_datetime(item.get("startDate"))
 
         return BangumiInfo(
             name=name,
             keyword=bangumi_id,
-            update_time=update_time,
+            cover=cover,
+            update_time=map_update_time(item.get("type"), item.get("dayOfWeek")),
             data_source="mikan",
-            subtitle_groups=",".join(subtitle_groups) if subtitle_groups else None,
-            episodes=episodes,
+            description=item.get("description"),
+            year=fallback_year,
+            season=fallback_season,
+            seasons=normalize_season_entries(item.get("seasons"), fallback_year, fallback_season),
+            start_date=start_date,
+            source_updated_at=updated_at,
+            is_gray=updated_at is None,
         )
 
-    async def _parse_episodes(self, html: str, bangumi_id: str, subtitle_group_map: dict = None) -> list[EpisodeInfo]:
-        soup = BeautifulSoup(html, "lxml")
-        episodes = []
+    async def fetch_bangumi_calendar(self, year: int | None = None, season: str | None = None) -> list[BangumiInfo]:
+        params: dict[str, object] = {}
+        if year is not None and season is not None:
+            params = {"year": year, "season": season}
+        items = await self._get_paginated("/bangumi", params)
 
-        container = soup.find("div", class_="central-container")
-        if not container:
-            return episodes
+        bangumi_list: list[BangumiInfo] = []
+        for item in items:
+            info = self._parse_bangumi_info(item, fallback_year=year, fallback_season=season)
+            if info is not None:
+                bangumi_list.append(info)
+        return bangumi_list
 
-        episode_containers = {}
-        for tag in container.contents:
-            if not hasattr(tag, "attrs"):
-                continue
+    async def fetch_single_bangumi(self, bangumi_id: str) -> BangumiInfo | None:
+        path = f"/bangumi/{quote(str(bangumi_id), safe='')}"
+        data = await self._get_json(path, allow_404=True)
+        if not data:
+            return None
 
-            subtitle_id = tag.attrs.get("id")
-            if subtitle_id:
-                episode_containers[subtitle_id] = tag.find_next_sibling("div", class_="episode-table")
+        info = self._parse_bangumi_info(data)
+        if info is None:
+            return None
 
-        for subtitle_id, table in episode_containers.items():
-            if not table:
-                continue
-
-            for tr in table.find_all("tr")[1:]:
-                try:
-                    title_elem = tr.find("a", class_="magnet-link-wrap")
-                    magnet_elem = tr.find("a", class_="magnet-link")
-
-                    if not title_elem or not magnet_elem:
-                        continue
-
-                    title = title_elem.text.strip()
-                    magnet = magnet_elem.get("data-clipboard-text", "")
-
-                    torrent_url = None
-                    for a in tr.find_all("a"):
-                        href = a.get("href", "")
-                        if href and href.endswith(".torrent"):
-                            torrent_url = urljoin(self.base_url, href)
-                            break
-
-                    tds = tr.find_all("td")
-                    publish_time = None
-                    if len(tds) >= 4:
-                        time_str = tds[3].text.strip()
-                        try:
-                            dt = datetime.strptime(time_str, "%Y/%m/%d %H:%M")
-                            publish_time = beijing_to_utc(dt)
-                        except ValueError:
-                            pass
-
-                    subtitle_group_name = subtitle_id
-                    if subtitle_group_map and subtitle_id in subtitle_group_map:
-                        subtitle_group_name = subtitle_group_map[subtitle_id]
-
-                    episodes.append(
-                        EpisodeInfo(
-                            title=title,
-                            episode_number=parse_episode_number(title),
-                            torrent_url=torrent_url,
-                            magnet_url=magnet,
-                            subtitle_group=subtitle_group_name,
-                            publish_time=publish_time,
-                        )
-                    )
-                except Exception:
+        group_parts: list[str] = []
+        subtitle_groups = data.get("subtitleGroups") or []
+        if isinstance(subtitle_groups, list):
+            for group in subtitle_groups:
+                if not isinstance(group, dict):
                     continue
+                group_id, group_name = group.get("id"), group.get("name")
+                if group_id is not None and group_name:
+                    group_parts.append(f"{group_id}:{str(group_name).strip()}")
+        info.subtitle_groups = ",".join(group_parts) if group_parts else None
+        return info
 
-        return episodes
+    @staticmethod
+    def _parse_episode(item: dict) -> EpisodeInfo | None:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            return None
+        subtitle_group = item.get("subtitleGroupName")
+        return EpisodeInfo(
+            title=title,
+            episode_number=parse_episode_number(title),
+            torrent_url=item.get("torrentUrl") or None,
+            magnet_url=item.get("magnetUrl") or None,
+            file_size=parse_size_bytes(item.get("size")),
+            subtitle_group=str(subtitle_group).strip() if subtitle_group else None,
+            publish_time=parse_utc_datetime(item.get("publishedAt")),
+        )
 
     async def fetch_episode_of_bangumi(self, bangumi_id: str, max_page: int = 3) -> list[EpisodeInfo]:
-        bangumi = await self.fetch_single_bangumi(bangumi_id)
-        return bangumi.episodes if bangumi else []
+        page_limit = max(1, int(max_page)) if max_page is not None else None
+        path = f"/bangumi/{quote(str(bangumi_id), safe='')}/episodes"
+        items = await self._get_paginated(path, max_pages=page_limit)
+
+        episodes: list[EpisodeInfo] = []
+        for item in items:
+            info = self._parse_episode(item)
+            if info is not None:
+                episodes.append(info)
+        return episodes
 
     async def search_by_keyword(self, keyword: str, count: int = 3) -> list[EpisodeInfo]:
-        url = f"{self.base_url}/Home/Search"
-        html = await self._get_page(url, params={"searchstr": keyword})
-        soup = BeautifulSoup(html, "lxml")
+        # 保持现有搜索列表语义：固定第一页 100 条；count 仅保留旧接口签名，实际不使用
+        data = await self._get_json("/search", {"q": keyword, "page": 1, "pageSize": API_PAGE_SIZE})
+        items = data.get("items") if data else None
+        if not isinstance(items, list):
+            return []
 
-        episodes = []
-
-        for tr in soup.find_all("tr", attrs={"class": "js-search-results-row"}):
-            try:
-                title_elem = tr.find("a", class_="magnet-link-wrap")
-                magnet_elem = tr.find("a", class_="magnet-link")
-
-                if not title_elem or not magnet_elem:
-                    continue
-
-                title = title_elem.text.strip()
-                magnet = magnet_elem.get("data-clipboard-text", "")
-
-                torrent_url = None
-                for a in tr.find_all("a"):
-                    href = a.get("href", "")
-                    if href and href.endswith(".torrent"):
-                        torrent_url = urljoin(self.base_url, href)
-                        break
-
-                tds = tr.find_all("td")
-                publish_time = None
-                if len(tds) >= 4:
-                    time_str = tds[3].text.strip()
-                    try:
-                        dt = datetime.strptime(time_str, "%Y/%m/%d %H:%M")
-                        publish_time = beijing_to_utc(dt)
-                    except ValueError:
-                        pass
-
-                episodes.append(
-                    EpisodeInfo(
-                        title=title,
-                        episode_number=parse_episode_number(title),
-                        torrent_url=torrent_url,
-                        magnet_url=magnet,
-                        publish_time=publish_time,
-                    )
-                )
-            except Exception:
+        episodes: list[EpisodeInfo] = []
+        for item in items:
+            if not isinstance(item, dict):
                 continue
-
+            info = self._parse_episode(item)
+            if info is not None:
+                episodes.append(info)
         return episodes
 
     async def close(self):

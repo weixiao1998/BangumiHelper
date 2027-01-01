@@ -96,6 +96,10 @@ pnpm dev
    - `fetch_episode_of_bangumi` - 获取番剧剧集列表
    - `search_by_keyword` - 按关键词搜索
 3. 时间解析：使用 `beijing_to_utc()` 将数据源时间转为 UTC（如果数据源是北京时间）
+   - 蜜柑公开 API v1 的 `startDate`/`updatedAt`/`publishedAt` 是不带偏移的 **UTC** 字符串，
+     必须用 `parse_utc_datetime()` 直接按 UTC 解析，不能再套 `beijing_to_utc()`；
+   - 季度列表按 `hasMore` 翻页取全；搜索固定 `page=1&pageSize=100`；网络/超时/非 2xx
+     抛 `DataSourceError`（API 层统一返回 502）。
 4. 在 `services/data_sources/__init__.py` 的 `DATA_SOURCES` 字典中注册
 5. 如需新数据库字段：创建 Alembic 迁移
    ```bash
@@ -160,4 +164,6 @@ pnpm dev
 - 数据源解析时间后，使用 `app/core/utils.py` 中的工具函数转换：
   - `utc_now()` - 获取当前 UTC 时间
   - `beijing_to_utc(dt)` - 北京时间转 UTC
+  - `parse_utc_datetime(value)` - 蜜柑 API 的无偏移 UTC 时间字符串 -> UTC（不做二次时区转换）
+- 当前番剧季度（`current_anime_season` 与前端 Calendar）统一按北京时间 `Asia/Shanghai` 计算
 - 前端使用 `dayjs.utc(time).local().format()` 转为用户本地时间显示

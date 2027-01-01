@@ -30,7 +30,7 @@
           <el-card
             v-for="bangumi in day.bangumi_list"
             :key="bangumi.id"
-            class="bangumi-card"
+            :class="['bangumi-card', { 'bangumi-card--gray': isGrayCard(bangumi) }]"
             @click="router.push(`/bangumi/${bangumi.id}`)"
           >
             <img
@@ -44,6 +44,7 @@
               <div class="name" :title="bangumi.name">{{ bangumi.name }}</div>
               <div class="meta">
                 <el-tag v-if="bangumi.is_subscribed" type="success" size="small">已订阅</el-tag>
+                <el-tag v-if="bangumi.is_unaired" type="warning" size="small">未开播</el-tag>
                 <el-tag v-if="bangumi.seasons && bangumi.seasons.length" type="info" size="small">{{ formatSeasons(bangumi.seasons) }}</el-tag>
               </div>
             </div>
@@ -69,6 +70,10 @@ interface BangumiItem {
   update_time: string
   is_subscribed: boolean
   seasons: string[]
+  start_date?: string | null
+  source_updated_at?: string | null
+  is_gray?: boolean | null
+  is_unaired?: boolean
 }
 
 interface CalendarDay {
@@ -84,8 +89,9 @@ const refreshing = ref(false)
 const dataSource = ref('mikan')
 const calendarData = ref<CalendarDay[]>([])
 
-const year = ref(new Date().getFullYear())
-const season = ref(currentSeasonFromDate())
+const initialShanghaiDate = getShanghaiDateParts()
+const year = ref(initialShanghaiDate.year)
+const season = ref(seasonFromMonth(initialShanghaiDate.month))
 const yearOptions = buildYearOptions()
 const seasonOptions = [
   { value: '春', label: '春季' },
@@ -116,16 +122,35 @@ function formatSeasons(seasons: string[]): string {
     .join(' / ')
 }
 
-function currentSeasonFromDate(): string {
-  const m = new Date().getMonth() + 1
-  if (m >= 1 && m <= 3) return '冬'
-  if (m >= 4 && m <= 6) return '春'
-  if (m >= 7 && m <= 9) return '夏'
+function seasonFromMonth(month: number): string {
+  if (month >= 1 && month <= 3) return '冬'
+  if (month >= 4 && month <= 6) return '春'
+  if (month >= 7 && month <= 9) return '夏'
   return '秋'
 }
 
+// 与后端 current_anime_season 一致：统一按北京时间 Asia/Shanghai 计算年份、月份和星期，
+// 避免浏览器所在时区或 UTC 月初 8 小时错位。
+function getShanghaiDateParts(date = new Date()): { year: number; month: number; weekday: string } {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    weekday: 'short',
+  }).formatToParts(date)
+  const values: Record<string, string> = {}
+  for (const part of parts) {
+    if (part.type !== 'literal') values[part.type] = part.value
+  }
+  return {
+    year: Number(values.year),
+    month: Number(values.month),
+    weekday: (values.weekday || '').toLowerCase(),
+  }
+}
+
 function buildYearOptions(): number[] {
-  const now = new Date().getFullYear()
+  const now = getShanghaiDateParts().year
   const list: number[] = []
   for (let y = now; y >= now - 6; y--) list.push(y)
   return list
@@ -141,21 +166,27 @@ const weekdayNames: Record<string, string> = {
   sat: '星期六',
   movie: '剧场版',
   ova: 'OVA',
+  web: 'WEB',
   unknown: '未知',
 }
 
 // 以周一为一周基准顺序，便于按「今天」轮转
 const weekdayOrder = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
-// 非星期分组（剧场版/OVA/未知）统一排在星期分组之后
-const specialDayOrder = ['movie', 'ova', 'unknown']
+// 非星期分组（剧场版/OVA/WEB/未知）统一排在星期分组之后
+const specialDayOrder = ['movie', 'ova', 'web', 'unknown']
 
 function todayWeekdayKey(): string {
-  // getDay(): 0=周日 … 6=周六，与后端 update_time 的小写取值一致
-  return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][new Date().getDay()]
+  return getShanghaiDateParts().weekday
 }
 
 function isToday(weekday: string): boolean {
   return (weekday || '').toLowerCase() === todayWeekdayKey()
+}
+
+// 灰色卡片：API 推断的“暂无资源”（is_gray=true）或尚未开播（is_unaired=true）。
+// 旧数据迁移后 is_gray 为 null，不会误判成灰卡；正常卡片不加任何额外 class。
+function isGrayCard(bangumi: BangumiItem): boolean {
+  return bangumi.is_gray === true || bangumi.is_unaired === true
 }
 
 // 以「今天」为起点重排：今天在最前，其后按星期顺序轮转（今天之后的本周日期在前），

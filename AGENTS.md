@@ -89,6 +89,7 @@ frontend/src/
 - **Node / pnpm 版本**: 前端统一 **Node 26**（当前 LTS，`frontend/Dockerfile` 的 `node:26-alpine`、CI `node-version: "26"`、仓库根 `.nvmrc`、`engines.node>=26` 四处保持一致）。**Node 26 起发行版不再自带 corepack**，Dockerfile 里要先 `npm install -g corepack@0.35.0 && corepack enable`。pnpm 版本**只在 `frontend/package.json` 的 `packageManager` 声明**（当前 pnpm 12）：Dockerfile 靠 corepack 跟随，CI 用 `pnpm/action-setup` 的 `package_json_file` 读取。pnpm 12 起构建脚本审批从 `onlyBuiltDependencies` 改为 `allowBuilds`（写在 `pnpm-workspace.yaml`，否则 `pnpm install` 报 `ERR_PNPM_IGNORED_BUILDS`），且 lockfile 会多一段记录 pnpm 自身版本的 YAML 文档（`packageManagerDependencies`），属正常格式
 - **依赖安全**: JWT 用 PyJWT（`import jwt`），**不要**换回已停更的 python-jose（无修复版本的 critical CVE）；`cryptography` 必须显式依赖——MySQL 8 用户是 `caching_sha2_password`，PyMySQL 靠它连库（此前是被 `python-jose[cryptography]` 捎带装的）。前端传递依赖的版本抬升写在 `pnpm-workspace.yaml` 的 `overrides`（pnpm 10 起不再读 package.json 的 `pnpm` 字段），Dockerfile 的依赖层必须 `COPY` 该文件
 - **插件模式**: 数据源 → 继承抽象基类 → `__init__.py` 注册字典 → 工厂函数获取
+- **数据源**: 蜜柑数据源走公开 API v1（基址为运行时配置 `mikan_url` + `/api/v1`），不抓 HTML；时间字段（`startDate`/`updatedAt`/`publishedAt`）是 **UTC 无时区偏移**，用 `parse_utc_datetime()` 直接按 UTC 解析，禁止再按北京时间二次转换；网络/超时/非 2xx 抛 `DataSourceError`，全局映射为 502。搜索固定 `page=1&pageSize=100`（保持列表页语义）；季度列表按 `hasMore` 翻页取全
 - **下载投放方式**: 只有 RSS（服务端出 feed，用户下载器拉取）。目标形态是公网共享实例，用户下载器在各自 NAT 后，服务器**无法**主动推送，因此不提供"服务器直推下载器"的字段与接口；下载器地址/凭据不应再进入数据模型
 - **订阅组**: 用户可创建多个 `subscription_groups`；每个组有一份组默认过滤规则、启用状态、组级 RSS token。每个用户至少保留一个组（注册自动创建「默认订阅组」，最后一个组不可删除）。删除有订阅的组必须显式 `delete_subscriptions=true`，前端二次确认后级联删除订阅
 - **订阅归属**: `subscriptions.group_id` 非空；同一番剧可订阅到多个组，但同一组内不允许重复。移动订阅到其他组时目标组内不能已有同一番剧
@@ -100,9 +101,10 @@ frontend/src/
 - **前端自动导入**: Element Plus 组件/图标无需手动 import
 - **Lint**: Ruff line-length=120, target=py314, 忽略 E501
 - **认证**: JWT, 首个注册用户自动成为管理员
-- **季度建模**: 番剧与季度（年份+春/夏/秋/冬）是多对多（半年番/年番跨多季），用 `bangumi_seasons` 关联表表达，不放 bangumi 列；季度值与蜜柑 `seasonStr` 参数一致
+- **季度建模**: 番剧与季度（年份+春/夏/秋/冬）是多对多（半年番/年番跨多季），用 `bangumi_seasons` 关联表表达，不放 bangumi 列；季度值与蜜柑 `season` 参数一致。刷新时把 API 返回的完整 `seasons` 去重后批量幂等 upsert（先按 `(bangumi_id, year, season)` 预查，避免 N+1），**不删除旧关联**；`type=WEB` 入库并以 `update_time=WEB` 单独分组，剧场版/OVA 分别为 `Movie`/`OVA`
+- **灰卡/未开播状态**: `bangumi.start_date`、`source_updated_at`、`is_gray`（migration 015，全部可空以兼容旧数据）；`is_gray=True` 表示蜜柑 `updatedAt` 为空（暂无资源），`is_unaired` 按 `start_date > now` 实时计算并在 API 输出。`Bangumi.status` 是历史未使用字段，不要复用；前端日历对 `is_gray=true` 或 `is_unaired=true` 的卡片加 `.bangumi-card--gray`
 - **配置分层**: 引导配置（SECRET_KEY/DB_* 等）在 `.env`，改后需 `up -d` 重建容器；运行时配置（MIKAN_URL/蜜柑账号/代理/注册模式 等）存 DB，由管理 UI「系统设置」维护，即时生效
-- **时间处理**: 后端统一使用 UTC 时间存储和传输，前端使用 `dayjs.utc().local()` 转为用户本地时间显示。时间工具函数位于 `app/core/utils.py`
+- **时间处理**: 后端统一使用 UTC 时间存储和传输，前端使用 `dayjs.utc().local()` 转为用户本地时间显示。时间工具函数位于 `app/core/utils.py`；当前番剧季度前后端统一按 `Asia/Shanghai` 判定（避免 UTC 月初 8 小时错位）
 - **封面代理**: `GET /api/bangumi/{id}/cover` 免认证（`<img>` 无法携带 JWT header）；支持 `?w=`（64~1600）返回缩略图并缓存到 `{DATA_DIR}/covers`。列表/卡片用 `utils/cover.ts` 的 `coverThumb`/`coverSrcset` 按显示宽度取小图（避免浏览器把 1200px 原图大幅缩小导致线条发黑），详情页保持原图
 
 ## 详细文档索引

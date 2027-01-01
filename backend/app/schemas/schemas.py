@@ -1,7 +1,9 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, field_serializer, field_validator
+from pydantic import BaseModel, EmailStr, computed_field, field_serializer, field_validator
+
+from app.core.utils import utc_now
 
 
 def _cover_proxy_url(bangumi_id: int) -> str:
@@ -90,6 +92,12 @@ def _coerce_seasons(value) -> list[str]:
     return result
 
 
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 class BangumiBase(BaseModel):
     name: str
     keyword: str
@@ -99,6 +107,17 @@ class BangumiBase(BaseModel):
     data_source: str = "mikan"
     subtitle_groups: str | None = None
     description: str | None = None
+    # 灰色/未放送状态：is_gray=None 表示迁移前旧数据/尚未同步，不应误判成灰卡；
+    # is_unaired 每次按当前 UTC 时间根据 start_date 实时计算。
+    start_date: datetime | None = None
+    source_updated_at: datetime | None = None
+    is_gray: bool | None = None
+
+    @computed_field
+    @property
+    def is_unaired(self) -> bool:
+        start_date = _as_utc(self.start_date)
+        return start_date is not None and start_date > utc_now()
 
 
 class BangumiCreate(BangumiBase):

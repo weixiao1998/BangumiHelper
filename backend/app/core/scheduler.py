@@ -16,7 +16,7 @@ from app.services.data_sources import get_available_data_sources, get_data_sourc
 scheduler: AsyncIOScheduler | None = None
 
 # 定时刷新剧集时的节流参数：串行抓取、番剧间限速，避免触发数据源限流。
-# max_page 对 mikan 无效（仅解析单番剧详情页），取与手动刷新一致的默认值。
+# mikan API v1 的剧集接口每页 100 条，max_page=3 即单番最多刷新 300 条。
 _EPISODE_REFRESH_MAX_PAGE = 3
 _EPISODE_REFRESH_SLEEP_SECONDS = 2.0
 
@@ -36,7 +36,8 @@ _EPISODE_STALE_DAYS = 15
 async def refresh_bangumi_calendar():
     logger.info(f"[Scheduler] Starting bangumi calendar refresh at {datetime.now()}")
 
-    # 当前正在播放的季度：自动刷新当前季并为番剧打上季度标签；历史季度由管理界面上手动刷新。
+    # 当前正在播放的季度（北京时间 Asia/Shanghai）：自动刷新当前季并为番剧打上季度标签；
+    # 历史季度由管理界面上手动刷新。
     year, season = current_anime_season()
 
     for source_name in get_available_data_sources():
