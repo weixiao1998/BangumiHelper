@@ -320,6 +320,77 @@ class SearchResult(BaseModel):
     file_size: float | None = None
 
 
+class EpisodeSearchItem(BaseModel):
+    """单集资源搜索结果条目（保留蜜柑原始匹配信息）。"""
+
+    id: str
+    title: str
+    episode_number: int = 0
+    bangumi_id: str | None = None
+    bangumi_title: str | None = None
+    subtitle_group: str | None = None
+    subtitle_group_id: str | None = None
+    size: str | None = None
+    file_size: float | None = None
+    published_at: datetime | None = None
+    magnet_url: str | None = None
+    torrent_url: str | None = None
+    hash: str | None = None
+
+
+class EpisodeSearchResponse(BaseModel):
+    mode: Literal["episode"] = "episode"
+    items: list[EpisodeSearchItem]
+    total: int = 0
+    page: int = 1
+    page_size: int = 0
+    has_more: bool = False
+    warning: str | None = None
+
+
+class BangumiSearchItem(BaseModel):
+    """番剧模式搜索结果卡片。"""
+
+    bangumi_id: str
+    local_id: int | None = None
+    name: str
+    cover: str | None = None
+    # 归一化内容类型：TV / Movie / OVA / WEB（未知时为 None）
+    type: str | None = None
+    update_time: str = "Unknown"
+    seasons: list[str] = []
+    is_subscribed: bool = False
+    in_library: bool = False
+    matched_episode_count: int = 0
+    latest_match_at: datetime | None = None
+    start_date: datetime | None = None
+    source_updated_at: datetime | None = None
+    is_gray: bool | None = None
+    subtitle_groups: str | None = None
+
+    @computed_field
+    @property
+    def is_unaired(self) -> bool:
+        start_date = _as_utc(self.start_date)
+        return start_date is not None and start_date > utc_now()
+
+
+class BangumiSearchResponse(BaseModel):
+    mode: Literal["bangumi"] = "bangumi"
+    items: list[BangumiSearchItem]
+    total: int = 0
+    page: int = 1
+    page_size: int = 24
+    has_more: bool = False
+    truncated: bool = False
+    warning: str | None = None
+
+
+class BangumiEnsureRequest(BaseModel):
+    bangumi_id: str
+    data_source: str = "mikan"
+
+
 class RSSFeedResponse(BaseModel):
     title: str
     link: str

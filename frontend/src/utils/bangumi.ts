@@ -16,6 +16,8 @@ const TYPE_LABELS: Record<string, string> = {
   web: 'WEB',
 }
 
+const TV_UPDATE_KEYS = new Set(['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'tv'])
+
 export interface SeasonEntry {
   label: string
   year: number
@@ -31,6 +33,14 @@ export interface GrayState {
 /** 现有 update_time 中 Movie/OVA/WEB 是类型分组键；返回对应中文角标，TV 返回 null。 */
 export function typeBadgeLabel(updateTime: string | null | undefined): string | null {
   return TYPE_LABELS[(updateTime || '').trim().toLowerCase()] || null
+}
+
+/** 搜索卡片类型角标：Movie/OVA/WEB 沿用现有语义，星期分组与 TV 显示 TV。 */
+export function searchTypeBadgeLabel(updateTime: string | null | undefined): string | null {
+  const badge = typeBadgeLabel(updateTime)
+  if (badge) return badge
+  const key = (updateTime || '').trim().toLowerCase()
+  return TV_UPDATE_KEYS.has(key) ? 'TV' : null
 }
 
 /** 区分未开播与已开播但暂无资源；旧数据 is_gray=null 不视为灰卡。 */

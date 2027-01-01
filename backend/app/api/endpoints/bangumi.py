@@ -1,8 +1,9 @@
 from datetime import UTC
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -11,15 +12,28 @@ from app.core.database import async_session_maker, get_async_session
 from app.core.utils import utc_now
 from app.models.models import Bangumi, BangumiSeason, Episode, Subscription, User
 from app.schemas import (
+    BangumiEnsureRequest,
     BangumiListResponse,
     BangumiResponse,
+    BangumiSearchResponse,
     CalendarResponse,
     EpisodeDetailResponse,
+    EpisodeSearchResponse,
     MessageResponse,
     SearchResult,
 )
 from app.services.cover_cache import get_cover_response
 from app.services.data_sources import get_data_source
+from app.services.data_sources.base import DataSourceError
+from app.services.search_service import (
+    BANGUMI_SEARCH_LIMIT,
+    UPSTREAM_DETAIL_FILL_LIMIT,
+    build_bangumi_search_candidates,
+    dedupe_episodes,
+    episode_info_to_item,
+    fetch_upstream_bangumi_details,
+    fetch_upstream_bangumi_matches,
+)
 
 router = APIRouter()
 
@@ -128,30 +142,206 @@ async def get_calendar(
     return calendar
 
 
-@router.get("/search", response_model=list[SearchResult])
-async def search_bangumi(
-    keyword: str = Query(..., description="搜索关键词"),
-    data_source: str = Query(default="mikan", description="数据源"),
-    current_user: User = Depends(get_current_active_user),
-):
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def _query_local_bangumis(
+    session: AsyncSession,
+    keyword: str,
+    data_source: str,
+    source_ids: set[str] | None = None,
+) -> list[Bangumi]:
+    """按标题匹配本地番剧，同时补齐上游命中 bangumiId 对应的已有本地记录。"""
+    pattern = f"%{_escape_like(keyword.lower())}%"
+    conditions = [func.lower(Bangumi.name).like(pattern, escape="\\")]
+    if source_ids:
+        conditions.append(Bangumi.keyword.in_(sorted(source_ids)))
+    result = await session.execute(
+        select(Bangumi)
+        .options(selectinload(Bangumi.seasons))
+        .where(
+            Bangumi.data_source == data_source,
+            or_(*conditions),
+        )
+    )
+    return list(result.scalars().all())
+
+
+async def _search_episode_resources(
+    keyword: str,
+    data_source: str,
+    page: int,
+    page_size: int,
+) -> EpisodeSearchResponse:
     source = await get_data_source(data_source)
     try:
-        results = await source.search_by_keyword(keyword)
+        page_data = await source.search_episodes(keyword, page=page, page_size=page_size)
     finally:
         await source.close()
 
-    return [
-        SearchResult(
-            title=r.title,
-            episode_number=r.episode_number,
-            torrent_url=r.torrent_url,
-            magnet_url=r.magnet_url,
-            subtitle_group=r.subtitle_group,
-            publish_time=r.publish_time,
-            file_size=r.file_size,
+    items = dedupe_episodes(page_data.items)
+    return EpisodeSearchResponse(
+        items=[episode_info_to_item(item) for item in items],
+        total=page_data.total,
+        page=page_data.page,
+        page_size=page_data.page_size,
+        has_more=page_data.has_more,
+    )
+
+
+async def _search_bangumi_cards(
+    keyword: str,
+    data_source: str,
+    session: AsyncSession,
+    current_user: User,
+) -> BangumiSearchResponse:
+    source = await get_data_source(data_source)
+    try:
+        upstream_failed = False
+        upstream_error: DataSourceError | None = None
+        upstream_matches = {}
+        upstream_has_more = False
+        try:
+            upstream_matches, upstream_has_more = await fetch_upstream_bangumi_matches(source, keyword)
+        except DataSourceError as exc:
+            upstream_failed = True
+            upstream_error = exc
+            logger.warning(f"[Search] 上游搜索失败，尝试本地降级: {exc}")
+
+        local_bangumis = await _query_local_bangumis(
+            session,
+            keyword,
+            data_source,
+            set(upstream_matches) if not upstream_failed else None,
         )
-        for r in results
-    ]
+        if upstream_failed and not local_bangumis:
+            # 上游失败且本地也没有匹配结果：整页错误（全局映射为 502）。
+            assert upstream_error is not None
+            raise upstream_error
+
+        warning: str | None = None
+        if upstream_failed:
+            warning = "上游搜索暂不可用，当前仅显示本地匹配的番剧结果"
+            upstream_has_more = False
+
+        subscribed_ids: set[int] = set()
+        local_ids = [bangumi.id for bangumi in local_bangumis if bangumi.id is not None]
+        if local_ids:
+            subscribed_result = await session.execute(
+                select(Subscription.bangumi_id).where(
+                    Subscription.user_id == current_user.id,
+                    Subscription.bangumi_id.in_(local_ids),
+                )
+            )
+            subscribed_ids = set(subscribed_result.scalars().all())
+
+        # 先按已有信息排序，优先给最相关的未入库结果补齐详情，避免浪费上游配额。
+        preliminary = build_bangumi_search_candidates(
+            keyword,
+            upstream_matches,
+            local_bangumis,
+            subscribed_ids,
+            detail_infos={},
+        )
+        unrecorded_ids = [
+            item.bangumi_id for item in preliminary if not item.in_library
+        ][:UPSTREAM_DETAIL_FILL_LIMIT]
+        detail_infos = {}
+        if unrecorded_ids:
+            detail_infos, detail_failures = await fetch_upstream_bangumi_details(
+                source,
+                data_source,
+                unrecorded_ids,
+            )
+            if detail_failures and warning is None:
+                warning = "部分未入库番剧详情暂时无法获取，已降级展示"
+
+        candidates = build_bangumi_search_candidates(
+            keyword,
+            upstream_matches,
+            local_bangumis,
+            subscribed_ids,
+            detail_infos=detail_infos,
+        )
+        truncated = len(candidates) > BANGUMI_SEARCH_LIMIT or upstream_has_more
+        return BangumiSearchResponse(
+            items=candidates[:BANGUMI_SEARCH_LIMIT],
+            total=len(candidates),
+            page=1,
+            page_size=BANGUMI_SEARCH_LIMIT,
+            has_more=False,
+            truncated=truncated,
+            warning=warning,
+        )
+    finally:
+        await source.close()
+
+
+@router.get("/search", response_model=EpisodeSearchResponse | BangumiSearchResponse)
+async def search_bangumi(
+    keyword: str = Query(..., description="搜索关键词"),
+    mode: Literal["bangumi", "episode"] = Query(
+        default="episode",
+        description="搜索模式：episode=单集资源（默认，兼容旧调用），bangumi=番剧",
+    ),
+    data_source: str = Query(default="mikan", description="数据源"),
+    page: int = Query(default=1, ge=1, description="单集模式页码"),
+    page_size: int = Query(default=24, ge=1, le=30, description="单集模式每页条数（20-30）"),
+    session: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    normalized_keyword = keyword.strip()
+    if not normalized_keyword:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="搜索关键词不能为空")
+
+    if mode == "episode":
+        return await _search_episode_resources(normalized_keyword, data_source, page, page_size)
+    return await _search_bangumi_cards(normalized_keyword, data_source, session, current_user)
+
+
+@router.post("/ensure", response_model=BangumiResponse)
+async def ensure_bangumi(
+    payload: BangumiEnsureRequest,
+    session: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """按需把数据源番剧写入本地数据库（幂等），供搜索页未入库结果跳转/快捷订阅。"""
+    source_id = str(payload.bangumi_id).strip()
+    if not source_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="番剧 ID 不能为空")
+
+    # 已有本地记录直接返回，避免重复请求上游或重复插入。
+    existing_result = await session.execute(
+        select(Bangumi)
+        .options(selectinload(Bangumi.episodes), selectinload(Bangumi.seasons))
+        .where(Bangumi.keyword == source_id)
+    )
+    existing = existing_result.scalar_one_or_none()
+    if existing is not None:
+        return existing
+
+    source = await get_data_source(payload.data_source)
+    try:
+        bangumi = await source.ensure_bangumi(session, source_id)
+    finally:
+        await source.close()
+
+    if bangumi is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="番剧不存在或数据源暂未收录",
+        )
+
+    result = await session.execute(
+        select(Bangumi)
+        .options(selectinload(Bangumi.episodes), selectinload(Bangumi.seasons))
+        .where(Bangumi.id == bangumi.id)
+    )
+    ensured = result.scalar_one_or_none()
+    if ensured is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="番剧入库失败")
+    return ensured
 
 
 @router.post("/refresh", response_model=MessageResponse)

@@ -9,6 +9,7 @@ from app.services.data_sources.base import (
     BaseDataSource,
     DataSourceError,
     EpisodeInfo,
+    EpisodeSearchPage,
     normalize_season_entries,
 )
 
@@ -91,6 +92,33 @@ def parse_size_bytes(value: str | int | float | None) -> float | None:
     if multiplier is None:
         return None
     return float(match.group(1)) * multiplier
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _episode_resource_key(item: dict) -> str | None:
+    raw_hash = item.get("hash")
+    if raw_hash is not None and str(raw_hash).strip():
+        return f"hash:{str(raw_hash).strip()}"
+    raw_id = item.get("id")
+    if raw_id is not None and str(raw_id).strip():
+        return f"id:{str(raw_id).strip()}"
+    for field in ("magnetUrl", "torrentUrl"):
+        value = item.get(field)
+        if value is not None and str(value).strip():
+            return f"{field}:{str(value).strip()}"
+    return None
 
 
 class MikanDataSource(BaseDataSource):
@@ -249,14 +277,44 @@ class MikanDataSource(BaseDataSource):
         if not title:
             return None
         subtitle_group = item.get("subtitleGroupName")
+        raw_id = item.get("id")
+        raw_hash = item.get("hash")
+        hash_value = str(raw_hash).strip() if raw_hash is not None and str(raw_hash).strip() else None
+        resource_id = hash_value or (str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else None)
+        raw_bangumi_id = item.get("bangumiId")
+        bangumi_id = (
+            str(raw_bangumi_id).strip()
+            if raw_bangumi_id is not None and str(raw_bangumi_id).strip()
+            else None
+        )
+        raw_bangumi_title = item.get("bangumiTitle")
+        bangumi_title = (
+            str(raw_bangumi_title).strip()
+            if raw_bangumi_title is not None and str(raw_bangumi_title).strip()
+            else None
+        )
+        raw_subtitle_group_id = item.get("subtitleGroupId")
+        subtitle_group_id = (
+            str(raw_subtitle_group_id).strip()
+            if raw_subtitle_group_id is not None and str(raw_subtitle_group_id).strip()
+            else None
+        )
+        raw_size = item.get("size")
+        size_text = str(raw_size).strip() if raw_size is not None and str(raw_size).strip() else None
         return EpisodeInfo(
             title=title,
             episode_number=parse_episode_number(title),
             torrent_url=item.get("torrentUrl") or None,
             magnet_url=item.get("magnetUrl") or None,
-            file_size=parse_size_bytes(item.get("size")),
+            file_size=parse_size_bytes(raw_size),
             subtitle_group=str(subtitle_group).strip() if subtitle_group else None,
             publish_time=parse_utc_datetime(item.get("publishedAt")),
+            resource_id=resource_id,
+            hash=hash_value,
+            bangumi_id=bangumi_id,
+            bangumi_title=bangumi_title,
+            subtitle_group_id=subtitle_group_id,
+            size_text=size_text,
         )
 
     async def fetch_episode_of_bangumi(self, bangumi_id: str, max_page: int = 3) -> list[EpisodeInfo]:
@@ -286,6 +344,52 @@ class MikanDataSource(BaseDataSource):
             if info is not None:
                 episodes.append(info)
         return episodes
+
+    async def search_episodes(
+        self, keyword: str, page: int = 1, page_size: int = 24
+    ) -> EpisodeSearchPage:
+        """按 page/pageSize 搜索单集资源，保留 bangumiId/bangumiTitle/hash 等真实字段。"""
+        safe_page = max(1, int(page))
+        safe_page_size = max(1, int(page_size))
+        data = await self._get_json(
+            "/search",
+            {"q": keyword, "page": safe_page, "pageSize": safe_page_size},
+        )
+        raw_items = data.get("items") if data else None
+        if not isinstance(raw_items, list):
+            raw_items = []
+
+        items: list[EpisodeInfo] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            key = _episode_resource_key(item)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            info = self._parse_episode(item)
+            if info is not None:
+                items.append(info)
+
+        raw_total = data.get("total") if data else None
+        total = _safe_int(raw_total, len(items))
+        response_page = max(1, _safe_int(data.get("page") if data else None, safe_page))
+        response_page_size = max(1, _safe_int(data.get("pageSize") if data else None, safe_page_size))
+        raw_has_more = data.get("hasMore") if data else None
+        if isinstance(raw_has_more, bool):
+            has_more = raw_has_more
+        else:
+            has_more = response_page * response_page_size < total
+
+        return EpisodeSearchPage(
+            items=items,
+            total=total,
+            page=response_page,
+            page_size=response_page_size,
+            has_more=has_more,
+        )
 
     async def close(self):
         if self._session and not self._session.closed:
