@@ -249,6 +249,21 @@ async def test_single_bangumi_maps_detail_subtitle_groups_and_utc_times():
 
 
 @pytest.mark.asyncio
+async def test_update_signal_uses_detail_updated_at_without_fetching_episode_list():
+    source = _make_source()
+    detail = _calendar_item(3887, updatedAt="2027-01-01T12:10:00")
+    source._get_json = AsyncMock(return_value=detail)
+
+    signal = await source.fetch_bangumi_update_signal("3887")
+
+    assert signal is not None
+    assert signal.updated_at == datetime(2027, 1, 1, 12, 10, tzinfo=UTC)
+    assert source._get_json.await_count == 1
+    assert source._get_json.await_args.args == ("/bangumi/3887",)
+    assert source._get_json.await_args.kwargs == {"allow_404": True}
+
+
+@pytest.mark.asyncio
 async def test_single_bangumi_404_returns_none():
     source = _make_source()
     source._session = _FakeSession(_FakeResponse(status=404, body="not found"))

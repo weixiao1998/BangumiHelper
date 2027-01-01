@@ -7,11 +7,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.endpoints.auth import get_current_active_user
+from app.core.constants import AnimeSeason
 from app.core.database import async_session_maker, get_async_session
+from app.core.scheduler import calendar_refresh_lock
 from app.core.utils import utc_now
 from app.models.models import Bangumi, BangumiSeason, Episode, Subscription, User
 from app.schemas import (
     BangumiListResponse,
+    BangumiRefreshResponse,
     BangumiResponse,
     CalendarResponse,
     EpisodeDetailResponse,
@@ -19,7 +22,8 @@ from app.schemas import (
     SearchResult,
 )
 from app.services.cover_cache import get_cover_response
-from app.services.data_sources import get_data_source
+from app.services.data_sources import get_available_data_sources, get_data_source
+from app.services.data_sources.base import DataSourceError
 
 router = APIRouter()
 
@@ -154,7 +158,7 @@ async def search_bangumi(
     ]
 
 
-@router.post("/refresh", response_model=MessageResponse)
+@router.post("/refresh", response_model=BangumiRefreshResponse)
 async def refresh_bangumi_list(
     data_source: str = Query(default="mikan", description="数据源"),
     year: int | None = Query(default=None, description="年份，如 2025；与 season 一起指定则按该季度刷新"),
@@ -165,13 +169,55 @@ async def refresh_bangumi_list(
     if not current_user.is_admin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要管理员权限")
 
-    source = await get_data_source(data_source)
-    try:
-        await source.fetch_and_save_bangumi(session, year=year, season=season)
-    finally:
-        await source.close()
+    if (year is None) != (season is None):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="year 和 season 必须同时提供")
+    if season is not None and not AnimeSeason.is_valid_season(season):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="季度必须是 春/夏/秋/冬 之一")
+    if year is not None and not AnimeSeason.is_valid_year(year):
+        min_year, max_year = AnimeSeason.year_range()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"年份需在 {min_year}-{max_year} 之间",
+        )
+    if data_source not in get_available_data_sources():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="无效的数据源")
 
-    return MessageResponse(message="番剧列表刷新成功")
+    # 与定时日历刷新互斥：冲突时直接返回 409，前端可让管理员稍后重试；
+    # 同一进程内不会并发 upsert bangumi / bangumi_seasons 造成唯一键竞争。
+    if calendar_refresh_lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="已有番剧刷新任务正在进行，请稍后重试",
+        )
+
+    await calendar_refresh_lock.acquire()
+    source = None
+    try:
+        source = await get_data_source(data_source)
+        bangumi_list = await source.fetch_and_save_bangumi(session, year=year, season=season)
+    except DataSourceError as exc:
+        logger.warning(f"[CalendarRefresh] Manual refresh failed for {data_source} {year} {season}: {exc}")
+        raise
+    except Exception:
+        logger.exception(f"[CalendarRefresh] Manual refresh error for {data_source} {year} {season}")
+        raise
+    finally:
+        try:
+            if source is not None:
+                await source.close()
+        finally:
+            calendar_refresh_lock.release()
+
+    count = len(bangumi_list)
+    if year is not None and season is not None:
+        message = f"{year} 年{season}季刷新成功，共 {count} 部番剧"
+    else:
+        message = f"番剧列表刷新成功，共 {count} 部番剧"
+    logger.info(
+        f"[CalendarRefresh] User {current_user.username} refreshed {data_source} "
+        f"year={year} season={season}, count={count}"
+    )
+    return BangumiRefreshResponse(message=message, count=count, year=year, season=season)
 
 
 @router.get("/episodes/{episode_id}", response_model=EpisodeDetailResponse)
