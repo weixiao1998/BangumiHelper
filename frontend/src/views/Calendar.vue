@@ -12,7 +12,13 @@
         <el-select v-model="season" placeholder="季度" style="width: 110px" @change="fetchCalendar">
           <el-option v-for="s in seasonOptions" :key="s.value" :label="s.label" :value="s.value" />
         </el-select>
-        <el-button v-if="userStore.isAdmin" type="primary" :loading="refreshing" @click="refreshCalendar">
+        <el-button
+          v-if="userStore.isAdmin"
+          type="primary"
+          :loading="refreshing"
+          :disabled="refreshing"
+          @click="refreshCalendar"
+        >
           刷新列表
         </el-button>
       </div>
@@ -30,7 +36,7 @@
           <el-card
             v-for="bangumi in day.bangumi_list"
             :key="bangumi.id"
-            class="bangumi-card"
+            :class="['bangumi-card', { 'bangumi-card--gray': isGrayCard(bangumi) }]"
             @click="router.push(`/bangumi/${bangumi.id}`)"
           >
             <img
@@ -44,7 +50,29 @@
               <div class="name" :title="bangumi.name">{{ bangumi.name }}</div>
               <div class="meta">
                 <el-tag v-if="bangumi.is_subscribed" type="success" size="small">已订阅</el-tag>
-                <el-tag v-if="bangumi.seasons && bangumi.seasons.length" type="info" size="small">{{ formatSeasons(bangumi.seasons) }}</el-tag>
+                <el-tag v-if="typeBadgeLabel(bangumi.update_time)" type="warning" size="small">
+                  {{ typeBadgeLabel(bangumi.update_time) }}
+                </el-tag>
+                <el-tag v-if="grayLabel(bangumi)" :type="grayTagType(bangumi)" size="small">
+                  {{ grayLabel(bangumi) }}
+                </el-tag>
+                <el-tag
+                  v-if="bangumi.seasons && bangumi.seasons.length"
+                  type="info"
+                  size="small"
+                  class="season-tag"
+                >
+                  {{ formatSeasons(visibleSeasons(bangumi)) }}
+                </el-tag>
+                <button
+                  v-if="hiddenSeasonCount(bangumi) > 0"
+                  type="button"
+                  class="seasons-toggle"
+                  :aria-expanded="isSeasonsExpanded(bangumi.id)"
+                  @click.stop="toggleSeasons(bangumi.id)"
+                >
+                  {{ isSeasonsExpanded(bangumi.id) ? '收起' : `+${hiddenSeasonCount(bangumi)}` }}
+                </button>
               </div>
             </div>
           </el-card>
@@ -61,6 +89,7 @@ import { ElMessage } from 'element-plus'
 import { bangumiApi } from '@/api'
 import { useUserStore } from '@/stores/user'
 import { coverSrcset, coverThumb } from '@/utils/cover'
+import { formatSeasons, getRecentSeasons, grayState, typeBadgeLabel } from '@/utils/bangumi'
 
 interface BangumiItem {
   id: number
@@ -69,6 +98,10 @@ interface BangumiItem {
   update_time: string
   is_subscribed: boolean
   seasons: string[]
+  start_date?: string | null
+  source_updated_at?: string | null
+  is_gray?: boolean | null
+  is_unaired?: boolean
 }
 
 interface CalendarDay {
@@ -83,9 +116,11 @@ const loading = ref(false)
 const refreshing = ref(false)
 const dataSource = ref('mikan')
 const calendarData = ref<CalendarDay[]>([])
+const expandedSeasons = ref<Set<number>>(new Set())
 
-const year = ref(new Date().getFullYear())
-const season = ref(currentSeasonFromDate())
+const initialShanghaiDate = getShanghaiDateParts()
+const year = ref(initialShanghaiDate.year)
+const season = ref(seasonFromMonth(initialShanghaiDate.month))
 const yearOptions = buildYearOptions()
 const seasonOptions = [
   { value: '春', label: '春季' },
@@ -94,38 +129,35 @@ const seasonOptions = [
   { value: '冬', label: '冬季' },
 ]
 
-const seasonOrder = ['春', '夏', '秋', '冬']
-
-// 把 ["2026 夏", "2026 春"] 合并成一个紧凑标签 "2026 春·夏"，
-// 年番跨多季时如 "2025 春·夏·秋·冬 / 2026 春·夏"。
-function formatSeasons(seasons: string[]): string {
-  const byYear: Record<number, string[]> = {}
-  for (const s of seasons) {
-    const m = s.match(/^(\d{4})\s+(春|夏|秋|冬)$/)
-    if (!m) continue
-    const y = Number(m[1])
-    const q = m[2]
-    ;(byYear[y] ||= []).push(q)
-  }
-  return Object.keys(byYear)
-    .sort((a, b) => Number(a) - Number(b))
-    .map((y) => {
-      const qs = byYear[Number(y)].sort((a, b) => seasonOrder.indexOf(a) - seasonOrder.indexOf(b))
-      return `${y} ${qs.join('·')}`
-    })
-    .join(' / ')
-}
-
-function currentSeasonFromDate(): string {
-  const m = new Date().getMonth() + 1
-  if (m >= 1 && m <= 3) return '冬'
-  if (m >= 4 && m <= 6) return '春'
-  if (m >= 7 && m <= 9) return '夏'
+function seasonFromMonth(month: number): string {
+  if (month >= 1 && month <= 3) return '冬'
+  if (month >= 4 && month <= 6) return '春'
+  if (month >= 7 && month <= 9) return '夏'
   return '秋'
 }
 
+// 与后端 current_anime_season 一致：统一按北京时间 Asia/Shanghai 计算年份、月份和星期，
+// 避免浏览器所在时区或 UTC 月初 8 小时错位。
+function getShanghaiDateParts(date = new Date()): { year: number; month: number; weekday: string } {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    weekday: 'short',
+  }).formatToParts(date)
+  const values: Record<string, string> = {}
+  for (const part of parts) {
+    if (part.type !== 'literal') values[part.type] = part.value
+  }
+  return {
+    year: Number(values.year),
+    month: Number(values.month),
+    weekday: (values.weekday || '').toLowerCase(),
+  }
+}
+
 function buildYearOptions(): number[] {
-  const now = new Date().getFullYear()
+  const now = getShanghaiDateParts().year
   const list: number[] = []
   for (let y = now; y >= now - 6; y--) list.push(y)
   return list
@@ -141,21 +173,57 @@ const weekdayNames: Record<string, string> = {
   sat: '星期六',
   movie: '剧场版',
   ova: 'OVA',
+  web: 'WEB',
   unknown: '未知',
 }
 
 // 以周一为一周基准顺序，便于按「今天」轮转
 const weekdayOrder = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
-// 非星期分组（剧场版/OVA/未知）统一排在星期分组之后
-const specialDayOrder = ['movie', 'ova', 'unknown']
+// 非星期分组（剧场版/OVA/WEB/未知）统一排在星期分组之后
+const specialDayOrder = ['movie', 'ova', 'web', 'unknown']
 
 function todayWeekdayKey(): string {
-  // getDay(): 0=周日 … 6=周六，与后端 update_time 的小写取值一致
-  return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][new Date().getDay()]
+  return getShanghaiDateParts().weekday
 }
 
 function isToday(weekday: string): boolean {
   return (weekday || '').toLowerCase() === todayWeekdayKey()
+}
+
+// 灰色卡片：区分“未开播”和“已开播 · 暂无资源”；旧数据 is_gray=null 不误判、不加 class。
+function isGrayCard(bangumi: BangumiItem): boolean {
+  return grayState(bangumi) !== null
+}
+
+function grayLabel(bangumi: BangumiItem): string {
+  return grayState(bangumi)?.label || ''
+}
+
+function grayTagType(bangumi: BangumiItem): 'warning' | 'info' {
+  return grayState(bangumi)?.kind === 'unaired' ? 'warning' : 'info'
+}
+
+function isSeasonsExpanded(id: number): boolean {
+  return expandedSeasons.value.has(id)
+}
+
+function toggleSeasons(id: number): void {
+  const next = new Set(expandedSeasons.value)
+  if (next.has(id)) {
+    next.delete(id)
+  } else {
+    next.add(id)
+  }
+  expandedSeasons.value = next
+}
+
+function visibleSeasons(bangumi: BangumiItem): string[] {
+  if (isSeasonsExpanded(bangumi.id)) return bangumi.seasons
+  return getRecentSeasons(bangumi.seasons).visible
+}
+
+function hiddenSeasonCount(bangumi: BangumiItem): number {
+  return getRecentSeasons(bangumi.seasons).hiddenCount
 }
 
 // 以「今天」为起点重排：今天在最前，其后按星期顺序轮转（今天之后的本周日期在前），
@@ -191,6 +259,7 @@ async function fetchCalendar() {
   loading.value = true
   try {
     const response = await bangumiApi.getCalendar(dataSource.value, year.value, season.value)
+    expandedSeasons.value = new Set()
     calendarData.value = sortFromToday(response.data)
   } catch {
     // Error handled by interceptor
@@ -200,10 +269,11 @@ async function fetchCalendar() {
 }
 
 async function refreshCalendar() {
+  if (refreshing.value) return
   refreshing.value = true
   try {
-    await bangumiApi.refresh(dataSource.value, year.value, season.value)
-    ElMessage.success('刷新成功')
+    const response = await bangumiApi.refresh(dataSource.value, year.value, season.value)
+    ElMessage.success(response.data?.message || '刷新成功')
     await fetchCalendar()
   } catch {
     // Error handled by interceptor

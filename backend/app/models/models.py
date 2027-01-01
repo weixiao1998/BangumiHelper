@@ -36,10 +36,17 @@ class Bangumi(Base):
     keyword: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     cover: Mapped[str | None] = mapped_column(String(500), nullable=True)
     update_time: Mapped[str] = mapped_column(String(10), default="Unknown")
+    # 历史遗留整数状态，当前业务未赋值/未使用；灰卡/未开播状态使用下方显式字段，避免复用本字段
     status: Mapped[int] = mapped_column(Integer, default=0)
     data_source: Mapped[str] = mapped_column(String(50), default="mikan")
     subtitle_groups: Mapped[str | None] = mapped_column(Text, nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 灰色/未放送状态（migration 015）：均允许为空，兼容迁移前的既有数据。
+    # start_date / source_updated_at 存 UTC；is_gray=None 表示旧数据/尚未同步，
+    # True 表示蜜柑 updatedAt 为空（暂无资源），False 表示有资源。
+    start_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    source_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    is_gray: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # 剧集定时刷新（自适应退避）状态
     last_episode_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     episode_check_interval: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 秒
