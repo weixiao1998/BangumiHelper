@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.models import Bangumi
@@ -154,8 +155,17 @@ class BaseDataSource(ABC):
             return None
         if not info.keyword:
             info.keyword = str(bangumi_id)
-        saved = await upsert_bangumi_infos(session, [info])
-        return saved.get(info.keyword)
+        try:
+            saved = await upsert_bangumi_infos(session, [info])
+            return saved.get(info.keyword)
+        except IntegrityError:
+            # 并发 ensure 同一番剧时，另一请求可能已先插入并触发唯一约束；
+            # 回滚后按 keyword 重查并返回已有记录，保证接口幂等。
+            from sqlalchemy import select
+
+            await session.rollback()
+            result = await session.execute(select(Bangumi).where(Bangumi.keyword == info.keyword))
+            return result.scalar_one_or_none()
 
     async def fetch_and_save_bangumi(
         self, session: AsyncSession, year: int | None = None, season: str | None = None

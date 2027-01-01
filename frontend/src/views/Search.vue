@@ -78,11 +78,7 @@
           class="bangumi-card search-bangumi-card"
           :class="{ 'bangumi-card--gray': isGrayCard(item) }"
           shadow="hover"
-          tabindex="0"
-          role="button"
-          :aria-label="`查看番剧 ${item.name}`"
           @click="openBangumiCard(item)"
-          @keydown="handleCardKeydown($event, item)"
         >
           <img
             :src="cardCover(item)"
@@ -92,7 +88,14 @@
             @error="onImgError"
           />
           <div class="info">
-            <div class="name" :title="item.name">{{ item.name }}</div>
+            <button
+              type="button"
+              class="name card-title-button"
+              :title="item.name"
+              @click.stop="openBangumiCard(item)"
+            >
+              {{ item.name }}
+            </button>
             <div class="meta">
               <el-tag v-if="searchTypeBadgeLabel(item.type || item.update_time)" type="warning" size="small">
                 {{ searchTypeBadgeLabel(item.type || item.update_time) }}
@@ -280,7 +283,6 @@ const truncated = ref(false)
 
 const bangumiResults = ref<BangumiSearchItem[]>([])
 const episodeResults = ref<EpisodeSearchItem[]>([])
-const total = ref(0)
 const hasMore = ref(false)
 const loadedPage = ref(0)
 const loadedKeyword = ref('')
@@ -353,7 +355,6 @@ function resetSearchState() {
   loadingMore.value = false
   bangumiResults.value = []
   episodeResults.value = []
-  total.value = 0
   hasMore.value = false
   loadedPage.value = 0
   loadedKeyword.value = ''
@@ -408,7 +409,6 @@ async function runFullSearch(keyword: string, nextMode: SearchMode, targetPage =
   truncated.value = false
   bangumiResults.value = []
   episodeResults.value = []
-  total.value = 0
   hasMore.value = false
   loadedPage.value = 0
   loadedKeyword.value = keyword
@@ -429,7 +429,6 @@ async function runFullSearch(keyword: string, nextMode: SearchMode, targetPage =
       if (seq !== requestSeq) return
       const data = response.data as BangumiSearchResponse
       bangumiResults.value = data.items || []
-      total.value = data.total
       truncated.value = Boolean(data.truncated)
       warning.value = data.warning || null
       hasMore.value = false
@@ -458,7 +457,6 @@ async function runFullSearch(keyword: string, nextMode: SearchMode, targetPage =
     }
     episodeResults.value = collected
     if (lastResponse) {
-      total.value = lastResponse.total
       hasMore.value = lastResponse.has_more
       warning.value = lastResponse.warning || null
     }
@@ -501,7 +499,6 @@ async function loadEpisodePage(targetPage: number, fromRoute = false) {
     if (seq !== requestSeq) return
     const data = response.data as EpisodeSearchResponse
     episodeResults.value = appendUniqueEpisodes(episodeResults.value, data.items || [])
-    total.value = data.total
     hasMore.value = data.has_more
     if (data.warning) warning.value = data.warning
     loadedPage.value = targetPage
@@ -764,13 +761,6 @@ function handleQuickDialogSaved() {
   quickDialogVisible.value = false
 }
 
-function handleCardKeydown(event: KeyboardEvent, item: BangumiSearchItem) {
-  if (event.target !== event.currentTarget) return
-  if (event.key !== 'Enter' && event.key !== ' ') return
-  event.preventDefault()
-  void openBangumiCard(item)
-}
-
 function cardCover(item: BangumiSearchItem): string {
   if (!item.cover) return '/placeholder.png'
   if (item.cover.startsWith('/api/')) return coverThumb(item.cover, 320)
@@ -925,20 +915,33 @@ function openTorrent(item: EpisodeSearchItem) {
 
 .search-bangumi-card {
   min-width: 0;
-  outline: none;
-
-  &:focus-visible {
-    box-shadow: 0 0 0 2px var(--el-color-primary);
-  }
 
   .info {
     min-width: 0;
   }
 
-  .name {
+  .card-title-button {
+    display: block;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
     white-space: normal;
     overflow-wrap: anywhere;
+    overflow: visible;
+    text-overflow: clip;
     line-height: 1.4;
+
+    &:focus-visible {
+      outline: 2px solid var(--el-color-primary);
+      outline-offset: 2px;
+      border-radius: 2px;
+    }
   }
 
   .match-meta {

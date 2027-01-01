@@ -62,6 +62,7 @@
                   v-if="hiddenSeasonCount(bangumi) > 0"
                   type="button"
                   class="seasons-toggle"
+                  :aria-expanded="isSeasonsExpanded(bangumi.id)"
                   @click.stop="toggleSeasons(bangumi.id)"
                 >
                   {{ isSeasonsExpanded(bangumi.id) ? '收起' : `+${hiddenSeasonCount(bangumi)}` }}

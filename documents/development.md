@@ -101,6 +101,8 @@ pnpm dev
    - 季度列表按 `hasMore` 翻页取全；旧 `search_by_keyword` 固定 `page=1&pageSize=100`，
      搜索页单集资源走 `search_episodes` 按 `page/pageSize(20–30)/hasMore` 分页；网络/超时/非 2xx
      抛 `DataSourceError`（API 层统一返回 502）。
+   - `GET /api/bangumi/search` 的 `mode` 默认 `episode` 只保证旧调用不传 mode 时的默认模式语义，
+     响应统一为新版 envelope，不再返回旧裸数组 `SearchResult`。
 4. 在 `services/data_sources/__init__.py` 的 `DATA_SOURCES` 字典中注册
 5. 如需新数据库字段：创建 Alembic 迁移
    ```bash

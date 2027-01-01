@@ -28,9 +28,11 @@ from app.services.data_sources.base import DataSourceError
 from app.services.search_service import (
     BANGUMI_SEARCH_LIMIT,
     UPSTREAM_DETAIL_FILL_LIMIT,
+    UpstreamBangumiMatch,
     build_bangumi_search_candidates,
     dedupe_episodes,
     episode_info_to_item,
+    fetch_bangumi_detail_cached,
     fetch_upstream_bangumi_details,
     fetch_upstream_bangumi_matches,
 )
@@ -200,10 +202,9 @@ async def _search_bangumi_cards(
     try:
         upstream_failed = False
         upstream_error: DataSourceError | None = None
-        upstream_matches = {}
-        upstream_has_more = False
+        upstream_matches: dict[str, UpstreamBangumiMatch] = {}
         try:
-            upstream_matches, upstream_has_more = await fetch_upstream_bangumi_matches(source, keyword)
+            upstream_matches, _ = await fetch_upstream_bangumi_matches(source, keyword)
         except DataSourceError as exc:
             upstream_failed = True
             upstream_error = exc
@@ -223,7 +224,6 @@ async def _search_bangumi_cards(
         warning: str | None = None
         if upstream_failed:
             warning = "上游搜索暂不可用，当前仅显示本地匹配的番剧结果"
-            upstream_has_more = False
 
         subscribed_ids: set[int] = set()
         local_ids = [bangumi.id for bangumi in local_bangumis if bangumi.id is not None]
@@ -243,6 +243,7 @@ async def _search_bangumi_cards(
             local_bangumis,
             subscribed_ids,
             detail_infos={},
+            data_source=data_source,
         )
         unrecorded_ids = [
             item.bangumi_id for item in preliminary if not item.in_library
@@ -263,8 +264,11 @@ async def _search_bangumi_cards(
             local_bangumis,
             subscribed_ids,
             detail_infos=detail_infos,
+            data_source=data_source,
         )
-        truncated = len(candidates) > BANGUMI_SEARCH_LIMIT or upstream_has_more
+        # V1 只按「聚合后的番剧候选超过 24 部」判定截断；上游单集还有更多页
+        # 不代表番剧候选被截断，避免仅 2-3 部番剧时错误提示“结果较多”。
+        truncated = len(candidates) > BANGUMI_SEARCH_LIMIT
         return BangumiSearchResponse(
             items=candidates[:BANGUMI_SEARCH_LIMIT],
             total=len(candidates),
@@ -283,14 +287,19 @@ async def search_bangumi(
     keyword: str = Query(..., description="搜索关键词"),
     mode: Literal["bangumi", "episode"] = Query(
         default="episode",
-        description="搜索模式：episode=单集资源（默认，兼容旧调用），bangumi=番剧",
+        description="搜索模式：episode=单集资源（默认；旧调用仅保证默认模式语义，响应为新版结构），bangumi=番剧",
     ),
     data_source: str = Query(default="mikan", description="数据源"),
     page: int = Query(default=1, ge=1, description="单集模式页码"),
-    page_size: int = Query(default=24, ge=1, le=30, description="单集模式每页条数（20-30）"),
+    page_size: int = Query(default=24, ge=1, le=30, description="单集模式每页条数（默认 24，最大 30）"),
     session: AsyncSession = Depends(get_async_session),
     current_user: User = Depends(get_current_active_user),
 ):
+    """搜索番剧或单集资源。
+
+    `mode` 省略时默认 `episode`（只保证旧调用不传 mode 时的默认模式语义）；
+    响应统一为新版 envelope，历史 `list[SearchResult]` 裸数组不再返回。
+    """
     normalized_keyword = keyword.strip()
     if not normalized_keyword:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="搜索关键词不能为空")
@@ -342,6 +351,32 @@ async def ensure_bangumi(
     if ensured is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="番剧入库失败")
     return ensured
+
+
+@router.get("/source-cover/{source_id}")
+async def get_source_cover(
+    source_id: str,
+    data_source: str = Query(default="mikan", description="数据源"),
+    w: int | None = Query(default=None, ge=64, le=1600, description="缩略图宽度，省略则返回原图"),
+):
+    """未入库番剧封面代理/缩略图（免认证，供 <img> 使用）。
+
+    与本地封面 `/api/bangumi/{id}/cover` 分开：这里按数据源 bangumiId 从详情缓存
+    解析封面，并复用 cover_cache 的别名兜底（如 mikanime.tv 302 小写路径 404）。
+    """
+    normalized_id = str(source_id).strip()
+    if not normalized_id or normalized_id.strip("0") == "":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="封面不存在")
+
+    source = await get_data_source(data_source)
+    try:
+        info = await fetch_bangumi_detail_cached(source, data_source, normalized_id)
+    finally:
+        await source.close()
+
+    if info is None or not info.cover:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="封面不存在")
+    return await get_cover_response(info.cover, width=w)
 
 
 @router.post("/refresh", response_model=MessageResponse)

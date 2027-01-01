@@ -387,7 +387,7 @@ class BangumiSearchResponse(BaseModel):
 
 
 class BangumiEnsureRequest(BaseModel):
-    bangumi_id: str
+    bangumi_id: str | int
     data_source: str = "mikan"
 
 

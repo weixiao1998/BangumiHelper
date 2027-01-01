@@ -1,14 +1,22 @@
 """搜索页双模式后端测试：字段映射、聚合去重、本地合并、降级与 ensure。"""
 
 import asyncio
+import json
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import urlencode
 
 import pytest
+from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 
 from app.api.endpoints import bangumi as bangumi_endpoint
+from app.api.endpoints.auth import get_current_active_user
+from app.core.database import get_async_session
 from app.core.system_config import SystemSettings
+from app.main import app
 from app.models.models import Bangumi, BangumiSeason, User
 from app.schemas.schemas import (
     BangumiEnsureRequest,
@@ -26,6 +34,7 @@ from app.services.data_sources.base import (
 )
 from app.services.data_sources.mikan import MikanDataSource
 from app.services.search_service import (
+    DETAIL_NEGATIVE_CACHE_TTL_SECONDS,
     TTLCache,
     UpstreamBangumiMatch,
     aggregate_bangumi_matches,
@@ -426,7 +435,7 @@ def test_build_bangumi_candidates_merges_local_and_sorts_exact_first():
     assert special.type == "OVA"
     assert special.update_time == "OVA"
     assert special.seasons == ["2026 冬"]
-    assert special.cover == "https://mikan.example/999.jpg"
+    assert special.cover == "/api/bangumi/source-cover/999?data_source=mikan"
     assert special.matched_episode_count == 5
 
     local_only_item = items[2]
@@ -589,6 +598,108 @@ async def test_fetch_upstream_details_limits_concurrency_degrades_and_caches():
 
 
 @pytest.mark.asyncio
+async def test_fetch_upstream_details_item_timeout_degrades_slow_item_only():
+    class _MixedSource(_FakeSearchSource):
+        async def fetch_single_bangumi(self, bangumi_id):
+            if bangumi_id == "slow":
+                await asyncio.sleep(1)
+            return BangumiInfo(name=f"番剧 {bangumi_id}", keyword=bangumi_id, data_source="mikan")
+
+    source = _MixedSource()
+    cache = TTLCache(ttl=60, max_size=16)
+    started = time.monotonic()
+
+    details, failures = await fetch_upstream_bangumi_details(
+        source,
+        "mikan",
+        ["fast", "slow"],
+        limit=2,
+        concurrency=2,
+        cache=cache,
+        item_timeout=0.05,
+        total_timeout=0.5,
+    )
+
+    elapsed = time.monotonic() - started
+    assert set(details) == {"fast"}
+    assert details["fast"].name == "番剧 fast"
+    assert failures == 1
+    assert elapsed < 0.8
+
+
+@pytest.mark.asyncio
+async def test_fetch_upstream_details_overall_timeout_cancels_pending_fill():
+    class _AlwaysSlowSource(_FakeSearchSource):
+        async def fetch_single_bangumi(self, bangumi_id):
+            await asyncio.sleep(1)
+            return BangumiInfo(name=f"番剧 {bangumi_id}", keyword=bangumi_id, data_source="mikan")
+
+    source = _AlwaysSlowSource()
+    cache = TTLCache(ttl=60, max_size=16)
+    started = time.monotonic()
+
+    details, failures = await fetch_upstream_bangumi_details(
+        source,
+        "mikan",
+        ["slow-1", "slow-2"],
+        limit=2,
+        concurrency=2,
+        cache=cache,
+        item_timeout=1.0,
+        total_timeout=0.05,
+    )
+
+    elapsed = time.monotonic() - started
+    assert details == {}
+    assert failures == 2
+    assert elapsed < 0.8
+
+
+@pytest.mark.asyncio
+async def test_fetch_upstream_details_negative_caches_404_with_short_ttl():
+    class _MissingSource(_FakeSearchSource):
+        def __init__(self):
+            super().__init__()
+            self.calls: list[str] = []
+
+        async def fetch_single_bangumi(self, bangumi_id):
+            self.calls.append(bangumi_id)
+            return None
+
+    now = [0.0]
+    source = _MissingSource()
+    cache = TTLCache(ttl=300, max_size=16, clock=lambda: now[0])
+
+    details, failures = await fetch_upstream_bangumi_details(
+        source,
+        "mikan",
+        ["404"],
+        limit=1,
+        cache=cache,
+    )
+    assert details == {}
+    assert failures == 0
+    assert source.calls == ["404"]
+
+    # 负缓存期内不重复打上游
+    details_again, failures_again = await fetch_upstream_bangumi_details(
+        source,
+        "mikan",
+        ["404"],
+        limit=1,
+        cache=cache,
+    )
+    assert details_again == {}
+    assert failures_again == 0
+    assert source.calls == ["404"]
+
+    # 短 TTL 过期后允许重试上游
+    now[0] = DETAIL_NEGATIVE_CACHE_TTL_SECONDS + 1
+    await fetch_upstream_bangumi_details(source, "mikan", ["404"], limit=1, cache=cache)
+    assert source.calls == ["404", "404"]
+
+
+@pytest.mark.asyncio
 async def test_bangumi_search_falls_back_to_local_when_upstream_fails(monkeypatch):
     local = _local_bangumi(1, name="名侦探柯南", keyword="227")
     session = _FakeSession(local_bangumis=[local], subscribed_ids=[1])
@@ -680,6 +791,74 @@ async def test_bangumi_search_truncates_at_24_and_marks_truncated(monkeypatch):
     assert len(response.items) == 24
     assert response.total == 25
     assert response.truncated is True
+
+
+@pytest.mark.asyncio
+async def test_bangumi_search_not_truncated_when_under_24_even_upstream_has_more(monkeypatch):
+    session = _FakeSession(local_bangumis=[])
+    episodes_page1 = [
+        _episode("h1", bangumi_id="101", bangumi_title="相关番剧 A"),
+        _episode("h2", bangumi_id="102", bangumi_title="相关番剧 B"),
+    ]
+    episodes_page2 = [_episode("h3", bangumi_id="101", bangumi_title="相关番剧 A")]
+    source = _FakeSearchSource(
+        pages={
+            1: EpisodeSearchPage(items=episodes_page1, total=300, page=1, page_size=100, has_more=True),
+            2: EpisodeSearchPage(items=episodes_page2, total=300, page=2, page_size=100, has_more=True),
+        },
+        details={},
+    )
+    monkeypatch.setattr(bangumi_endpoint, "get_data_source", AsyncMock(return_value=source))
+
+    response = await bangumi_endpoint._search_bangumi_cards(
+        "相关番剧",
+        "mikan",
+        session,
+        User(id=1, username="u", email="u@example.com", hashed_password="x"),
+    )
+
+    assert len(response.items) == 2
+    assert response.truncated is False
+    assert response.has_more is False
+
+
+@pytest.mark.asyncio
+async def test_source_cover_proxy_uses_cached_detail_cover_and_404_negative_cache(monkeypatch):
+    cover_url = "https://mikanime.tv/images/Bangumi/201310/91d95f43.jpg"
+    source = _FakeSearchSource(
+        details={
+            "227": BangumiInfo(
+                name="名侦探柯南",
+                keyword="227",
+                cover=cover_url,
+                update_time="Sun",
+                data_source="mikan",
+            )
+        }
+    )
+    monkeypatch.setattr(bangumi_endpoint, "get_data_source", AsyncMock(return_value=source))
+    fake_response = object()
+    cover_mock = AsyncMock(return_value=fake_response)
+    monkeypatch.setattr(bangumi_endpoint, "get_cover_response", cover_mock)
+
+    response = await bangumi_endpoint.get_source_cover("227", "mikan", 320)
+
+    assert response is fake_response
+    cover_mock.assert_awaited_once_with(cover_url, width=320)
+    assert source.closed is True
+
+    # 第二次命中详情正缓存，不再请求上游详情
+    await bangumi_endpoint.get_source_cover("227", "mikan", 320)
+    assert source.detail_calls == ["227"]
+
+    # 上游 404：返回 404 并写入短 TTL 负缓存，第二次不再打上游
+    with pytest.raises(HTTPException) as exc_info:
+        await bangumi_endpoint.get_source_cover("404404", "mikan", None)
+    assert exc_info.value.status_code == 404
+    with pytest.raises(HTTPException):
+        await bangumi_endpoint.get_source_cover("404404", "mikan", None)
+    assert source.detail_calls == ["227", "404404"]
+    assert cover_mock.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -786,3 +965,298 @@ async def test_ensure_endpoint_returns_existing_without_touching_upstream(monkey
 
     assert result is existing
     assert session.commit_count == 0
+
+
+class _ConcurrentEnsureStore:
+    """模拟两个并发 ensure 会话同时检查为空、随后唯一约束冲突。"""
+
+    def __init__(self):
+        self.bangumis: list[Bangumi] = []
+        self.seasons: list[BangumiSeason] = []
+        self.lock = asyncio.Lock()
+        self.flush_barrier = asyncio.Barrier(2)
+        self.next_id = 1
+
+    def make_session(self):
+        return _ConcurrentEnsureSession(self)
+
+
+class _ConcurrentEnsureSession:
+    def __init__(self, store: _ConcurrentEnsureStore):
+        self.store = store
+        self.added: list[object] = []
+        self.committed = False
+        self.rolled_back = False
+        self._flushed = False
+        self._pending_keywords: dict[int, str] = {}
+
+    async def execute(self, stmt):
+        text = str(stmt)
+        if "bangumi_seasons" in text:
+            return _FakeResult(list(self.store.seasons))
+        if "FROM bangumi" in text:
+            return _FakeResult(list(self.store.bangumis))
+        raise AssertionError(f"unexpected query: {text}")
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    def add_all(self, objs):
+        for obj in objs:
+            self.add(obj)
+
+    async def flush(self):
+        if self._flushed:
+            return
+        self._flushed = True
+        await self.store.flush_barrier.wait()
+        for obj in self.added:
+            if isinstance(obj, Bangumi):
+                obj.id = self.store.next_id
+                self._pending_keywords[obj.id] = obj.keyword
+
+    async def commit(self):
+        async with self.store.lock:
+            pending_bangumis = [obj for obj in self.added if isinstance(obj, Bangumi)]
+            for obj in pending_bangumis:
+                if any(existing.keyword == obj.keyword for existing in self.store.bangumis):
+                    raise IntegrityError("INSERT INTO bangumi", {}, Exception("Duplicate entry"))
+            id_map: dict[int, int] = {}
+            for obj in pending_bangumis:
+                old_id = obj.id
+                obj.id = self.store.next_id
+                self.store.next_id += 1
+                id_map[old_id] = obj.id
+                self.store.bangumis.append(obj)
+            for obj in self.added:
+                if isinstance(obj, BangumiSeason):
+                    obj.bangumi_id = id_map.get(obj.bangumi_id, obj.bangumi_id)
+                    self.store.seasons.append(obj)
+            self.committed = True
+            self.added.clear()
+
+    async def rollback(self):
+        self.rolled_back = True
+        self.added.clear()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_ensure_catches_integrity_error_and_returns_existing():
+    class _ConcurrentSource(_FakeSearchSource):
+        async def fetch_single_bangumi(self, bangumi_id):
+            await asyncio.sleep(0)
+            return BangumiInfo(
+                name="并发入库番剧",
+                keyword=bangumi_id,
+                update_time="Fri",
+                data_source="mikan",
+                seasons=[(2026, "秋")],
+                is_gray=False,
+            )
+
+    store = _ConcurrentEnsureStore()
+    source = _ConcurrentSource()
+    session_a = store.make_session()
+    session_b = store.make_session()
+
+    first, second = await asyncio.gather(
+        source.ensure_bangumi(session_a, "999"),
+        source.ensure_bangumi(session_b, "999"),
+    )
+
+    assert first is not None and second is not None
+    assert first.id == second.id == 1
+    assert len(store.bangumis) == 1
+    assert store.bangumis[0].keyword == "999"
+    assert len(store.seasons) == 1
+    assert sorted([session_a.committed, session_b.committed]) == [False, True]
+    assert sorted([session_a.rolled_back, session_b.rolled_back]) == [False, True]
+
+
+def test_bangumi_ensure_request_accepts_str_or_int_id():
+    assert str(BangumiEnsureRequest(bangumi_id=227).bangumi_id) == "227"
+    assert BangumiEnsureRequest(bangumi_id="227").bangumi_id == "227"
+
+
+async def _asgi_request(
+    method: str,
+    path: str,
+    query: dict[str, str] | None = None,
+    json_body: dict | None = None,
+) -> tuple[int, object]:
+    body_bytes = json.dumps(json_body).encode("utf-8") if json_body is not None else b""
+    headers = [(b"host", b"testserver")]
+    if json_body is not None:
+        headers.extend(
+            [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body_bytes)).encode("ascii")),
+            ]
+        )
+    query_string = urlencode(query or {}).encode("utf-8")
+    response_body = bytearray()
+    status_code = 0
+    request_sent = False
+
+    async def receive():
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+        elif message["type"] == "http.response.body":
+            response_body.extend(message.get("body", b""))
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("utf-8"),
+        "query_string": query_string,
+        "root_path": "",
+        "headers": headers,
+        "client": ("testclient", 123),
+        "server": ("testserver", 80),
+    }
+    await app(scope, receive, send)
+    if not response_body:
+        return status_code, None
+    text = response_body.decode("utf-8")
+    try:
+        return status_code, json.loads(text)
+    except json.JSONDecodeError:
+        return status_code, text
+
+
+@pytest.mark.asyncio
+async def test_real_asgi_search_episode_bangumi_200_400_422_and_502(monkeypatch):
+    session = _FakeSession(local_bangumis=[], subscribed_ids=[])
+    user = User(
+        id=1,
+        username="u",
+        email="u@example.com",
+        hashed_password="x",
+        is_active=True,
+        is_admin=False,
+    )
+
+    async def _override_session():
+        return session
+
+    async def _override_user():
+        return user
+
+    previous_overrides = dict(app.dependency_overrides)
+    app.dependency_overrides[get_async_session] = _override_session
+    app.dependency_overrides[get_current_active_user] = _override_user
+    try:
+        episode_page = EpisodeSearchPage(
+            items=[_episode("hash-a"), _episode("hash-a")],
+            total=50,
+            page=1,
+            page_size=20,
+            has_more=True,
+        )
+        episode_source = _FakeSearchSource(pages={1: episode_page})
+        monkeypatch.setattr(bangumi_endpoint, "get_data_source", AsyncMock(return_value=episode_source))
+
+        status_code, payload = await _asgi_request(
+            "GET",
+            "/api/bangumi/search",
+            {"keyword": "名侦探柯南", "mode": "episode", "page_size": "20"},
+        )
+        assert status_code == 200
+        assert isinstance(payload, dict)
+        assert payload["mode"] == "episode"
+        assert payload["page_size"] == 20
+        assert payload["has_more"] is True
+        assert len(payload["items"]) == 1
+        assert payload["items"][0]["bangumi_id"] == "227"
+        assert payload["items"][0]["subtitle_group"] == "银色子弹字幕组"
+        assert episode_source.closed is True
+
+        bangumi_source = _FakeSearchSource(
+            pages={
+                1: EpisodeSearchPage(
+                    items=[_episode("hash-b", bangumi_id="227", bangumi_title="名侦探柯南")],
+                    total=1,
+                    page=1,
+                    page_size=100,
+                    has_more=False,
+                )
+            },
+            details={
+                "227": BangumiInfo(
+                    name="名侦探柯南",
+                    keyword="227",
+                    cover="https://mikanime.tv/images/Bangumi/201310/91d95f43.jpg",
+                    update_time="Sun",
+                    data_source="mikan",
+                    seasons=[(2026, "秋")],
+                )
+            },
+        )
+        monkeypatch.setattr(bangumi_endpoint, "get_data_source", AsyncMock(return_value=bangumi_source))
+
+        status_code, payload = await _asgi_request(
+            "GET",
+            "/api/bangumi/search",
+            {"keyword": "名侦探柯南", "mode": "bangumi"},
+        )
+        assert status_code == 200
+        assert isinstance(payload, dict)
+        assert payload["mode"] == "bangumi"
+        assert payload["truncated"] is False
+        assert len(payload["items"]) == 1
+        assert payload["items"][0]["bangumi_id"] == "227"
+        assert payload["items"][0]["cover"] == "/api/bangumi/source-cover/227?data_source=mikan"
+        assert bangumi_source.closed is True
+
+        # 400：关键词仅空白
+        status_code, payload = await _asgi_request(
+            "GET",
+            "/api/bangumi/search",
+            {"keyword": "   ", "mode": "episode"},
+        )
+        assert status_code == 400
+        assert isinstance(payload, dict)
+        assert "不能为空" in payload["detail"]
+
+        # 422：缺少 keyword / 非法 mode / page_size 超限
+        status_code, _ = await _asgi_request("GET", "/api/bangumi/search", {"mode": "episode"})
+        assert status_code == 422
+        status_code, _ = await _asgi_request(
+            "GET",
+            "/api/bangumi/search",
+            {"keyword": "x", "mode": "invalid"},
+        )
+        assert status_code == 422
+        status_code, _ = await _asgi_request(
+            "GET",
+            "/api/bangumi/search",
+            {"keyword": "x", "mode": "episode", "page_size": "31"},
+        )
+        assert status_code == 422
+
+        # DataSourceError 仍由全局异常处理器映射为 502
+        failing_source = _FakeSearchSource(search_error=DataSourceError("上游 503"))
+        monkeypatch.setattr(bangumi_endpoint, "get_data_source", AsyncMock(return_value=failing_source))
+        status_code, payload = await _asgi_request(
+            "GET",
+            "/api/bangumi/search",
+            {"keyword": "不存在的本地番剧", "mode": "bangumi"},
+        )
+        assert status_code == 502
+        assert isinstance(payload, dict)
+        assert "上游 503" in payload["detail"]
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
