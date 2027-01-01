@@ -2,7 +2,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.models import Bangumi
 
 
 class DataSourceError(RuntimeError):
@@ -18,6 +21,24 @@ class EpisodeInfo:
     file_size: float | None = None
     subtitle_group: str | None = None
     publish_time: datetime | None = None
+    # 搜索接口可用的资源元数据（可选；剧集接口可能不提供）
+    resource_id: str | None = None
+    hash: str | None = None
+    bangumi_id: str | None = None
+    bangumi_title: str | None = None
+    subtitle_group_id: str | None = None
+    size_text: str | None = None
+
+
+@dataclass
+class EpisodeSearchPage:
+    """单集资源搜索的一页结果。"""
+
+    items: list[EpisodeInfo]
+    total: int = 0
+    page: int = 1
+    page_size: int = 0
+    has_more: bool = False
 
 
 @dataclass
@@ -112,88 +133,136 @@ class BaseDataSource(ABC):
     async def search_by_keyword(self, keyword: str, count: int = 3) -> list[EpisodeInfo]:
         pass
 
+    async def search_episodes(self, keyword: str, page: int = 1, page_size: int = 24) -> EpisodeSearchPage:
+        """分页搜索单集资源；未实现分页搜索的数据源回退到第一页 search_by_keyword。"""
+        episodes = await self.search_by_keyword(keyword)
+        safe_page = max(1, int(page))
+        safe_page_size = max(1, int(page_size))
+        if safe_page != 1:
+            return EpisodeSearchPage(items=[], total=len(episodes), page=safe_page, page_size=safe_page_size, has_more=False)
+        return EpisodeSearchPage(
+            items=episodes[:safe_page_size],
+            total=len(episodes),
+            page=1,
+            page_size=safe_page_size,
+            has_more=len(episodes) > safe_page_size,
+        )
+
+    async def ensure_bangumi(self, session: AsyncSession, bangumi_id: str) -> Bangumi | None:
+        """按需把单个数据源番剧写入本地数据库；已存在时幂等更新元信息。"""
+        info = await self.fetch_single_bangumi(str(bangumi_id))
+        if info is None:
+            return None
+        if not info.keyword:
+            info.keyword = str(bangumi_id)
+        try:
+            saved = await upsert_bangumi_infos(session, [info])
+            return saved.get(info.keyword)
+        except IntegrityError:
+            # 并发 ensure 同一番剧时，另一请求可能已先插入并触发唯一约束；
+            # 回滚后按 keyword 重查并返回已有记录，保证接口幂等。
+            from sqlalchemy import select
+
+            await session.rollback()
+            result = await session.execute(select(Bangumi).where(Bangumi.keyword == info.keyword))
+            return result.scalar_one_or_none()
+
     async def fetch_and_save_bangumi(
         self, session: AsyncSession, year: int | None = None, season: str | None = None
     ) -> list[BangumiInfo]:
-        from sqlalchemy import select
-
-        from app.models.models import Bangumi, BangumiSeason
-
         bangumi_list = await self.fetch_bangumi_calendar(year=year, season=season)
         if not bangumi_list:
             return bangumi_list
-
-        # 批量预查已有番剧，避免逐条 SELECT（N+1）
-        keywords = list(dict.fromkeys(info.keyword for info in bangumi_list))
-        existing_result = await session.execute(select(Bangumi).where(Bangumi.keyword.in_(keywords)))
-        existing_by_keyword = {b.keyword: b for b in existing_result.scalars().all()}
-
-        added_new = False
-        for bangumi_info in bangumi_list:
-            bangumi = existing_by_keyword.get(bangumi_info.keyword)
-            if bangumi is None:
-                bangumi = Bangumi(
-                    name=bangumi_info.name,
-                    keyword=bangumi_info.keyword,
-                    cover=bangumi_info.cover,
-                    update_time=bangumi_info.update_time,
-                    status=bangumi_info.status,
-                    data_source=bangumi_info.data_source,
-                    subtitle_groups=bangumi_info.subtitle_groups,
-                    description=bangumi_info.description,
-                    start_date=bangumi_info.start_date,
-                    source_updated_at=bangumi_info.source_updated_at,
-                    is_gray=bangumi_info.is_gray,
-                )
-                session.add(bangumi)
-                existing_by_keyword[bangumi_info.keyword] = bangumi
-                added_new = True
-            else:
-                # 重新抓取时刷新已有番剧元信息：周几/类别可能已修正（如 OVA/剧场版），标题/封面也可能变化。
-                bangumi.update_time = bangumi_info.update_time
-                if bangumi_info.name:
-                    bangumi.name = bangumi_info.name
-                if bangumi_info.cover:
-                    bangumi.cover = bangumi_info.cover
-                if bangumi_info.description:
-                    bangumi.description = bangumi_info.description
-                if bangumi_info.subtitle_groups:
-                    bangumi.subtitle_groups = bangumi_info.subtitle_groups
-                if bangumi_info.start_date is not None:
-                    bangumi.start_date = bangumi_info.start_date
-                # 数据源明确提供灰卡状态时再更新；updatedAt 为空也要显式写回 None
-                if bangumi_info.is_gray is not None:
-                    bangumi.is_gray = bangumi_info.is_gray
-                    bangumi.source_updated_at = bangumi_info.source_updated_at
-
-        if added_new:
-            await session.flush()  # 批量取得新番剧的 id
-
-        # 全量记录 API 返回的完整 seasons：按 (bangumi_id, year, season) 一次性预查并幂等补缺，
-        # 不删除旧关联（历史数据可能被 API 截断/修正，旧关联仅影响日历筛选与标签）。
-        desired_seasons: set[tuple[int, int, str]] = set()
-        bangumi_ids: set[int] = set()
-        for bangumi_info in bangumi_list:
-            bangumi = existing_by_keyword[bangumi_info.keyword]
-            bangumi_ids.add(bangumi.id)
-            for season_year, season_name in normalize_season_pairs(bangumi_info):
-                desired_seasons.add((bangumi.id, season_year, season_name))
-
-        if desired_seasons:
-            existing_seasons_result = await session.execute(
-                select(BangumiSeason).where(BangumiSeason.bangumi_id.in_(bangumi_ids))
-            )
-            existing_seasons = {
-                (row.bangumi_id, row.year, row.season) for row in existing_seasons_result.scalars().all()
-            }
-            missing_seasons = sorted(desired_seasons - existing_seasons)
-            if missing_seasons:
-                session.add_all(
-                    [
-                        BangumiSeason(bangumi_id=bangumi_id, year=season_year, season=season_name)
-                        for bangumi_id, season_year, season_name in missing_seasons
-                    ]
-                )
-
-        await session.commit()
+        await upsert_bangumi_infos(session, bangumi_list)
         return bangumi_list
+
+
+async def upsert_bangumi_infos(
+    session: AsyncSession,
+    bangumi_list: list[BangumiInfo],
+) -> dict[str, Bangumi]:
+    """批量幂等 upsert 番剧元信息与完整 seasons，不删除旧的季度关联。
+
+    日历刷新与按需 ensure 共用该逻辑：一次预查已有番剧、一次预查季度关联，避免 N+1。
+    """
+    from sqlalchemy import select
+
+    from app.models.models import Bangumi, BangumiSeason
+
+    if not bangumi_list:
+        return {}
+
+    # 批量预查已有番剧，避免逐条 SELECT（N+1）
+    keywords = list(dict.fromkeys(info.keyword for info in bangumi_list))
+    existing_result = await session.execute(select(Bangumi).where(Bangumi.keyword.in_(keywords)))
+    existing_by_keyword = {b.keyword: b for b in existing_result.scalars().all()}
+
+    added_new = False
+    for bangumi_info in bangumi_list:
+        bangumi = existing_by_keyword.get(bangumi_info.keyword)
+        if bangumi is None:
+            bangumi = Bangumi(
+                name=bangumi_info.name,
+                keyword=bangumi_info.keyword,
+                cover=bangumi_info.cover,
+                update_time=bangumi_info.update_time,
+                status=bangumi_info.status,
+                data_source=bangumi_info.data_source,
+                subtitle_groups=bangumi_info.subtitle_groups,
+                description=bangumi_info.description,
+                start_date=bangumi_info.start_date,
+                source_updated_at=bangumi_info.source_updated_at,
+                is_gray=bangumi_info.is_gray,
+            )
+            session.add(bangumi)
+            existing_by_keyword[bangumi_info.keyword] = bangumi
+            added_new = True
+        else:
+            # 重新抓取时刷新已有番剧元信息：周几/类别可能已修正（如 OVA/剧场版），标题/封面也可能变化。
+            bangumi.update_time = bangumi_info.update_time
+            if bangumi_info.name:
+                bangumi.name = bangumi_info.name
+            if bangumi_info.cover:
+                bangumi.cover = bangumi_info.cover
+            if bangumi_info.description:
+                bangumi.description = bangumi_info.description
+            if bangumi_info.subtitle_groups:
+                bangumi.subtitle_groups = bangumi_info.subtitle_groups
+            if bangumi_info.start_date is not None:
+                bangumi.start_date = bangumi_info.start_date
+            # 数据源明确提供灰卡状态时再更新；updatedAt 为空也要显式写回 None
+            if bangumi_info.is_gray is not None:
+                bangumi.is_gray = bangumi_info.is_gray
+                bangumi.source_updated_at = bangumi_info.source_updated_at
+
+    if added_new:
+        await session.flush()  # 批量取得新番剧的 id
+
+    # 全量记录 API 返回的完整 seasons：按 (bangumi_id, year, season) 一次性预查并幂等补缺，
+    # 不删除旧关联（历史数据可能被 API 截断/修正，旧关联仅影响日历筛选与标签）。
+    desired_seasons: set[tuple[int, int, str]] = set()
+    bangumi_ids: set[int] = set()
+    for bangumi_info in bangumi_list:
+        bangumi = existing_by_keyword[bangumi_info.keyword]
+        bangumi_ids.add(bangumi.id)
+        for season_year, season_name in normalize_season_pairs(bangumi_info):
+            desired_seasons.add((bangumi.id, season_year, season_name))
+
+    if desired_seasons:
+        existing_seasons_result = await session.execute(
+            select(BangumiSeason).where(BangumiSeason.bangumi_id.in_(bangumi_ids))
+        )
+        existing_seasons = {
+            (row.bangumi_id, row.year, row.season) for row in existing_seasons_result.scalars().all()
+        }
+        missing_seasons = sorted(desired_seasons - existing_seasons)
+        if missing_seasons:
+            session.add_all(
+                [
+                    BangumiSeason(bangumi_id=bangumi_id, year=season_year, season=season_name)
+                    for bangumi_id, season_year, season_name in missing_seasons
+                ]
+            )
+
+    await session.commit()
+    return {keyword: existing_by_keyword[keyword] for keyword in keywords if keyword in existing_by_keyword}

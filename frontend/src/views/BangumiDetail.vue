@@ -20,9 +20,25 @@
             <div class="detail-header-left">
               <h2>{{ bangumi.name }}</h2>
               <p class="meta">
-                <el-tag>更新: {{ bangumi.update_time }}</el-tag>
+                <el-tag v-if="typeBadgeLabel(bangumi.update_time)" type="warning">
+                  {{ typeBadgeLabel(bangumi.update_time) }}
+                </el-tag>
+                <el-tag v-else>更新: {{ bangumi.update_time }}</el-tag>
                 <el-tag type="info">{{ bangumi.data_source }}</el-tag>
-                <el-tag v-if="bangumi.seasons && bangumi.seasons.length" type="info">{{ formatSeasons(bangumi.seasons) }}</el-tag>
+                <el-tag v-if="grayLabel(bangumi)" :type="grayTagType(bangumi)">
+                  {{ grayLabel(bangumi) }}
+                </el-tag>
+                <template v-if="bangumi.seasons && bangumi.seasons.length">
+                  <el-tag type="info" class="season-tag">{{ formatSeasons(displaySeasons) }}</el-tag>
+                  <button
+                    v-if="hiddenSeasonCount > 0"
+                    type="button"
+                    class="seasons-toggle"
+                    @click="seasonsExpanded = !seasonsExpanded"
+                  >
+                    {{ seasonsExpanded ? '收起' : `+${hiddenSeasonCount}` }}
+                  </button>
+                </template>
                 <el-tag v-if="activeSource !== 'none'" type="warning">{{ sourceLabel }}</el-tag>
                 <el-tag v-if="isSubscribed" type="success">已订阅 {{ bangumiSubscriptions.length }} 组</el-tag>
                 <el-tag v-if="hasPausedSubscription" type="info">部分订阅已暂停</el-tag>
@@ -167,6 +183,7 @@ import { bangumiApi, groupApi, subscriptionApi } from '@/api'
 import SubscriptionSettingsDialog from '@/components/SubscriptionSettingsDialog.vue'
 import type { Subscription, SubscriptionGroup } from '@/types'
 import { ruleHasConditions } from '@/utils/filter'
+import { formatSeasons, getRecentSeasons, grayState, typeBadgeLabel } from '@/utils/bangumi'
 
 dayjs.extend(utc)
 
@@ -189,6 +206,10 @@ interface Bangumi {
   description: string
   subtitle_groups?: string | null
   seasons: string[]
+  start_date?: string | null
+  source_updated_at?: string | null
+  is_gray?: boolean | null
+  is_unaired?: boolean
   episodes: Episode[]
 }
 
@@ -205,6 +226,7 @@ const route = useRoute()
 const loading = ref(true)
 const refreshing = ref(false)
 const bangumi = ref<Bangumi | null>(null)
+const seasonsExpanded = ref(false)
 const episodes = ref<Episode[]>([])
 const groups = ref<SubscriptionGroup[]>([])
 const bangumiSubscriptions = ref<Subscription[]>([])
@@ -254,24 +276,18 @@ function formatTime(time: string | null | undefined): string {
   return dayjs.utc(time).local().format('YYYY-MM-DD HH:mm')
 }
 
-// 把多个季度合并成一个紧凑标签（如 "2026 春·夏"），供详情页与卡片复用。
-const seasonOrder = ['春', '夏', '秋', '冬']
-function formatSeasons(seasons: string[]): string {
-  const byYear: Record<number, string[]> = {}
-  for (const s of seasons) {
-    const m = s.match(/^(\d{4})\s+(春|夏|秋|冬)$/)
-    if (!m) continue
-    const y = Number(m[1])
-    const q = m[2]
-    ;(byYear[y] ||= []).push(q)
-  }
-  return Object.keys(byYear)
-    .sort((a, b) => Number(a) - Number(b))
-    .map((y) => {
-      const qs = byYear[Number(y)].sort((a, b) => seasonOrder.indexOf(a) - seasonOrder.indexOf(b))
-      return `${y} ${qs.join('·')}`
-    })
-    .join(' / ')
+const seasons = computed(() => bangumi.value?.seasons || [])
+const displaySeasons = computed(() =>
+  seasonsExpanded.value ? seasons.value : getRecentSeasons(seasons.value).visible,
+)
+const hiddenSeasonCount = computed(() => getRecentSeasons(seasons.value).hiddenCount)
+
+function grayLabel(item: Bangumi): string {
+  return grayState(item)?.label || ''
+}
+
+function grayTagType(item: Bangumi): 'warning' | 'info' {
+  return grayState(item)?.kind === 'unaired' ? 'warning' : 'info'
 }
 
 interface SubtitleGroup {
@@ -351,6 +367,7 @@ async function fetchBangumi() {
       subscriptionApi.getAll({ bangumi_id: bangumiId.value }),
     ])
     bangumi.value = bangumiResponse.data
+    seasonsExpanded.value = false
     episodes.value = bangumiResponse.data.episodes || []
     groups.value = groupsResponse.data
     bangumiSubscriptions.value = subscriptionsResponse.data

@@ -291,3 +291,40 @@ def test_gray_and_unaired_status_fields_in_api_output():
     aired_payload = BangumiListResponse.model_validate(aired).model_dump()
     assert aired_payload["is_gray"] is False
     assert aired_payload["is_unaired"] is False
+
+
+def test_gray_reason_flags_distinguish_unaired_and_no_resources():
+    # 已开播但 updatedAt 为空：灰色原因是“暂无资源”，不是未开播
+    no_resources = Bangumi(
+        id=4,
+        name="已开播暂无资源",
+        keyword="4",
+        update_time="WEB",
+        status=0,
+        data_source="mikan",
+        start_date=datetime(2020, 1, 1, 0, 0),
+        source_updated_at=None,
+        is_gray=True,
+    )
+    no_resources.seasons = []
+    no_resources_payload = BangumiListResponse.model_validate(no_resources).model_dump()
+    assert no_resources_payload["is_gray"] is True
+    assert no_resources_payload["is_unaired"] is False
+
+    # 尚未开播但已有资源：灰色原因是“未开播”，不是暂无资源
+    unaired_with_resources = Bangumi(
+        id=5,
+        name="未开播已有资源",
+        keyword="5",
+        update_time="Movie",
+        status=0,
+        data_source="mikan",
+        start_date=datetime(2099, 1, 1, 0, 0),
+        source_updated_at=datetime(2027, 1, 1, 0, 0),
+        is_gray=False,
+    )
+    unaired_with_resources.seasons = []
+    unaired_payload = BangumiListResponse.model_validate(unaired_with_resources).model_dump()
+    assert unaired_payload["is_gray"] is False
+    assert unaired_payload["is_unaired"] is True
+    assert unaired_payload["update_time"] == "Movie"

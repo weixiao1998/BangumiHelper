@@ -98,6 +98,34 @@ html, body {
   }
 }
 
+.season-tag {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+
+  .el-tag__content {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.seasons-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--el-color-primary);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 0 2px;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
 .weekday-section {
   margin-bottom: 30px;
 

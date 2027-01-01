@@ -47,3 +47,80 @@ export interface Subscription {
   bangumi: SubscriptionBangumi
   filter: FilterRuleFields | null
 }
+
+export type SearchMode = 'bangumi' | 'episode'
+
+/** 单集资源搜索结果条目。 */
+export interface EpisodeSearchItem {
+  id: string
+  title: string
+  episode_number: number
+  bangumi_id: string | null
+  bangumi_title: string | null
+  subtitle_group: string | null
+  subtitle_group_id: string | null
+  size: string | null
+  file_size: number | null
+  published_at: string | null
+  magnet_url: string | null
+  torrent_url: string | null
+  hash: string | null
+}
+
+export interface EpisodeSearchResponse {
+  mode: 'episode'
+  items: EpisodeSearchItem[]
+  total: number
+  page: number
+  page_size: number
+  has_more: boolean
+  warning: string | null
+}
+
+/** 番剧模式搜索结果卡片。 */
+export interface BangumiSearchItem {
+  bangumi_id: string
+  local_id: number | null
+  name: string
+  cover: string | null
+  type: string | null
+  update_time: string
+  seasons: string[]
+  is_subscribed: boolean
+  in_library: boolean
+  matched_episode_count: number
+  latest_match_at: string | null
+  start_date: string | null
+  source_updated_at: string | null
+  is_gray: boolean | null
+  is_unaired: boolean
+  subtitle_groups: string | null
+}
+
+export interface BangumiSearchResponse {
+  mode: 'bangumi'
+  items: BangumiSearchItem[]
+  total: number
+  page: number
+  page_size: number
+  has_more: boolean
+  truncated: boolean
+  warning: string | null
+}
+
+export type SearchResponse = EpisodeSearchResponse | BangumiSearchResponse
+
+/** ensure 接口返回的本地番剧详情摘要（供搜索卡片就地更新）。 */
+export interface BangumiDetailPayload {
+  id: number
+  name: string
+  cover: string | null
+  update_time: string
+  data_source: string
+  subtitle_groups?: string | null
+  seasons: string[]
+  start_date?: string | null
+  source_updated_at?: string | null
+  is_gray?: boolean | null
+  is_unaired?: boolean
+}
