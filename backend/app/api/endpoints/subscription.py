@@ -1,4 +1,7 @@
 
+from datetime import UTC, datetime
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,12 +18,18 @@ from app.schemas import (
     BangumiFilterUpdate,
     MessageResponse,
     SubscriptionCreate,
+    SubscriptionEpisodeItem,
+    SubscriptionEpisodesResponse,
     SubscriptionFilteringResponse,
     SubscriptionResponse,
+    SubscriptionSubtitleGroupFacet,
     SubscriptionUpdate,
 )
 
 router = APIRouter()
+
+UNKNOWN_SUBTITLE_GROUP = "未知字幕组"
+SUBSCRIPTION_EPISODES_MAX_PAGE_SIZE = 50
 
 SUBSCRIPTION_BASE_OPTIONS = (
     selectinload(Subscription.bangumi).selectinload(Bangumi.episodes),
@@ -28,6 +37,13 @@ SUBSCRIPTION_BASE_OPTIONS = (
     selectinload(Subscription.bangumi).selectinload(Bangumi.seasons),
     selectinload(Subscription.filter),
     # SubscriptionResponse.group 需要该关系；缺失会在序列化时触发懒加载 → MissingGreenlet
+    selectinload(Subscription.group),
+)
+
+# 剧集工作区自己查询/分页 episodes，不在订阅查询里 selectinload 全量剧集。
+SUBSCRIPTION_EPISODES_OPTIONS = (
+    selectinload(Subscription.bangumi),
+    selectinload(Subscription.filter),
     selectinload(Subscription.group),
 )
 
@@ -42,6 +58,165 @@ async def _get_user_subscription(subscription_id: int, user_id: int, session: As
     if not subscription:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订阅不存在")
     return subscription
+
+
+async def _get_user_subscription_for_episodes(
+    subscription_id: int, user_id: int, session: AsyncSession
+) -> Subscription:
+    """与其它订阅接口一致的归属校验：非本人或不存在统一返回 404。"""
+    result = await session.execute(
+        select(Subscription)
+        .options(*SUBSCRIPTION_EPISODES_OPTIONS)
+        .where(Subscription.id == subscription_id, Subscription.user_id == user_id)
+    )
+    subscription = result.scalar_one_or_none()
+    if not subscription:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订阅不存在")
+    return subscription
+
+
+def _subtitle_group_key(value: str | None) -> str:
+    normalized = (value or "").strip()
+    return normalized or UNKNOWN_SUBTITLE_GROUP
+
+
+def _resolve_subtitle_group_key(raw_value: str | None, bangumi: Bangumi | None) -> str | None:
+    """把字幕组筛选参数解析成与 Episode.subtitle_group 对齐的本地分组键。
+
+    支持字幕组名称、番剧 subtitle_groups 中的 ``id:名称`` 形式与纯数字 id；
+    空 subtitle_group 归入「未知字幕组」，与本地 facet 保持一致。
+    """
+    if raw_value is None:
+        return None
+    normalized = raw_value.strip()
+    if not normalized:
+        return None
+    if normalized == UNKNOWN_SUBTITLE_GROUP:
+        return UNKNOWN_SUBTITLE_GROUP
+
+    for part in (getattr(bangumi, "subtitle_groups", None) or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            group_id, group_name = part.split(":", 1)
+            group_id = group_id.strip()
+            group_name = group_name.strip()
+            if group_name and normalized in (group_id, part, group_name):
+                return _subtitle_group_key(group_name)
+        elif normalized == part:
+            return _subtitle_group_key(part)
+
+    return _subtitle_group_key(normalized)
+
+
+def _utc_timestamp(value: datetime | None) -> float:
+    if value is None:
+        return 0.0
+    utc_value = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return utc_value.timestamp()
+
+
+def _episode_sort_key(episode: Episode) -> tuple[int, float, int]:
+    """published_at DESC, id DESC；缺失发布时间排在最后。"""
+    if episode.publish_time is None:
+        return (1, 0.0, -(episode.id or 0))
+    return (0, -_utc_timestamp(episode.publish_time), -(episode.id or 0))
+
+
+def _ordered_unique_episodes(episodes: list[Episode]) -> list[Episode]:
+    seen_ids: set[int] = set()
+    unique: list[Episode] = []
+    for episode in episodes:
+        if episode.id is not None:
+            if episode.id in seen_ids:
+                continue
+            seen_ids.add(episode.id)
+        unique.append(episode)
+    unique.sort(key=_episode_sort_key)
+    return unique
+
+
+def build_subscription_episodes_response(
+    subscription: Subscription,
+    episodes: list[Episode],
+    *,
+    scope: str = "matched",
+    subtitle_group: str | None = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> SubscriptionEpisodesResponse:
+    """基于本地剧集计算分页、匹配标记与字幕组分面（不访问上游）。
+
+    过滤判定复用 ``app.core.filter_utils``：inherit 使用所属组规则，custom
+    使用订阅自身规则；空规则/无规则全部匹配。inherit 时遗留的订阅自定义规则
+    由 ``select_filter`` 忽略，不生效。
+    """
+    safe_page = max(1, int(page))
+    safe_page_size = min(max(1, int(page_size)), SUBSCRIPTION_EPISODES_MAX_PAGE_SIZE)
+    normalized_scope = "all" if scope == "all" else "matched"
+
+    ordered = _ordered_unique_episodes(episodes)
+    active_filter = select_filter(subscription.filter, subscription.group, subscription.filter_mode)
+    matched = filter_episodes(ordered, active_filter)
+    matched_ids = {episode.id for episode in matched}
+
+    matched_total = len(matched)
+    all_total = len(ordered)
+
+    facet_counts: dict[str, list[int]] = {}
+    for episode in ordered:
+        key = _subtitle_group_key(episode.subtitle_group)
+        counts = facet_counts.setdefault(key, [0, 0])
+        counts[0] += 1
+        if episode.id in matched_ids:
+            counts[1] += 1
+
+    facets = [
+        SubscriptionSubtitleGroupFacet(
+            subtitle_group=name,
+            total_count=all_count,
+            matched_count=matched_count,
+        )
+        for name, (all_count, matched_count) in sorted(
+            facet_counts.items(), key=lambda item: (-item[1][0], item[0])
+        )
+    ]
+
+    group_key = _resolve_subtitle_group_key(subtitle_group, subscription.bangumi)
+    scoped = matched if normalized_scope == "matched" else ordered
+    if group_key is not None:
+        scoped = [episode for episode in scoped if _subtitle_group_key(episode.subtitle_group) == group_key]
+
+    total = len(scoped)
+    start = (safe_page - 1) * safe_page_size
+    page_episodes = scoped[start : start + safe_page_size]
+    has_more = start + len(page_episodes) < total
+
+    items = [
+        SubscriptionEpisodeItem(
+            id=episode.id,
+            title=episode.title,
+            subtitle_group=episode.subtitle_group,
+            file_size=episode.file_size,
+            published_at=episode.publish_time,
+            magnet_url=episode.magnet_url,
+            torrent_url=episode.torrent_url,
+            matches_rules=episode.id in matched_ids,
+        )
+        for episode in page_episodes
+    ]
+
+    return SubscriptionEpisodesResponse(
+        items=items,
+        total=total,
+        page=safe_page,
+        page_size=safe_page_size,
+        has_more=has_more,
+        matched_total=matched_total,
+        all_total=all_total,
+        subtitle_groups=facets,
+    )
 
 
 @router.get("", response_model=list[SubscriptionResponse])
@@ -243,6 +418,42 @@ async def get_subscription_filtering(
         group_filter_available=has_conditions(subscription.group),
         active_subtitle_groups=active_filter.subtitle_groups if active_filter else None,
         matched_episode_ids=[ep.id for ep in matched],
+    )
+
+
+@router.get("/{subscription_id}/episodes", response_model=SubscriptionEpisodesResponse)
+async def get_subscription_episodes(
+    subscription_id: int,
+    scope: Literal["matched", "all"] = Query(
+        default="matched",
+        description="matched=仅当前生效规则命中项；all=本地全部剧集（含 matches_rules 标记）",
+    ),
+    subtitle_group: str | None = Query(
+        default=None,
+        description="按字幕组名称/番剧字幕组 id 过滤；省略为全部字幕组",
+    ),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=SUBSCRIPTION_EPISODES_MAX_PAGE_SIZE),
+    session: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """只读查询订阅番剧的本地剧集，绝不访问蜜柑或触发上游抓取。
+
+    长番总数/字幕组分面/规则命中均在服务端基于本地库完成，分页只返回请求切片。
+    匹配判定复用 filter_utils，前端不复制过滤逻辑。
+    """
+    subscription = await _get_user_subscription_for_episodes(subscription_id, current_user.id, session)
+    episodes_result = await session.execute(
+        select(Episode).where(Episode.bangumi_id == subscription.bangumi_id)
+    )
+    episodes = list(episodes_result.scalars().all())
+    return build_subscription_episodes_response(
+        subscription,
+        episodes,
+        scope=scope,
+        subtitle_group=subtitle_group,
+        page=page,
+        page_size=page_size,
     )
 
 
