@@ -101,6 +101,13 @@ async def _background_refresh_episodes(bangumi_id: int, data_source: str) -> Non
         logger.exception(f"[BangumiDetail] Background episode refresh failed for bangumi {bangumi_id}")
 
 
+def _calendar_resource_rank(bangumi: BangumiListResponse) -> int:
+    """日历卡片组内排序权重：有资源（含历史 is_gray=None）→ 已开播暂无资源 → 未开播。"""
+    if bangumi.is_gray is not True:
+        return 0
+    return 2 if bangumi.is_unaired else 1
+
+
 @router.get("/calendar", response_model=list[CalendarResponse])
 async def get_calendar(
     data_source: str = Query(default="mikan", description="数据源"),
@@ -153,6 +160,10 @@ async def get_calendar(
         if weekday not in weekday_map:
             weekday_map[weekday] = []
         weekday_map[weekday].append(bangumi_response)
+
+    # 只在每个 update_time/day 分组内部稳定排序（同权重保持原有顺序），不改变分组归属与分组顺序。
+    for bangumis in weekday_map.values():
+        bangumis.sort(key=_calendar_resource_rank)
 
     calendar = [CalendarResponse(weekday=day, bangumi_list=bangumis) for day, bangumis in weekday_map.items()]
 
