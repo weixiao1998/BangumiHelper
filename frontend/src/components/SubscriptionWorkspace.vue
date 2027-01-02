@@ -26,9 +26,6 @@
             <el-icon class="ws-title__icon" aria-hidden="true"><TopRight /></el-icon>
           </router-link>
           <span class="ws-group-chip" :title="groupName">{{ groupName }}</span>
-          <span class="ws-status-text" :class="{ 'ws-status-text--paused': status === 0 }">
-            {{ status === 0 ? '已暂停' : '启用' }}
-          </span>
         </div>
         <p v-if="secondaryMeta" class="ws-submeta">{{ secondaryMeta }}</p>
       </div>
@@ -86,24 +83,36 @@
 
       <div class="ws-body">
         <aside class="ws-groups" aria-label="字幕组筛选">
-          <div class="ws-group-list" role="group" aria-label="字幕组">
+          <div
+            class="ws-group-list"
+            role="listbox"
+            aria-label="字幕组"
+            @keydown="handleGroupListKeydown"
+          >
             <button
+              ref="allGroupsButton"
               type="button"
               class="ws-group-item"
               :class="{ active: selectedSubtitleGroup === '' }"
-              :aria-pressed="selectedSubtitleGroup === ''"
+              role="option"
+              :aria-selected="selectedSubtitleGroup === ''"
+              :tabindex="selectedSubtitleGroup === '' ? 0 : -1"
+              data-subtitle-group=""
               @click="selectSubtitleGroup('')"
             >
               <span class="ws-group-name">全部字幕组</span>
               <span class="ws-group-count">{{ allGroupsCount }}</span>
             </button>
             <button
-              v-for="facet in facets"
+              v-for="facet in visibleFacets"
               :key="facet.subtitle_group"
               type="button"
               class="ws-group-item"
               :class="{ active: selectedSubtitleGroup === facet.subtitle_group }"
-              :aria-pressed="selectedSubtitleGroup === facet.subtitle_group"
+              role="option"
+              :aria-selected="selectedSubtitleGroup === facet.subtitle_group"
+              :tabindex="selectedSubtitleGroup === facet.subtitle_group ? 0 : -1"
+              :data-subtitle-group="facet.subtitle_group"
               @click="selectSubtitleGroup(facet.subtitle_group)"
             >
               <span class="ws-group-name" :title="facet.subtitle_group">{{ facet.subtitle_group }}</span>
@@ -448,6 +457,7 @@ const refreshError = ref('')
 const status = ref(props.subscription.status)
 const statusPending = ref(false)
 const rootRef = ref<HTMLElement | null>(null)
+const allGroupsButton = ref<HTMLButtonElement | null>(null)
 const copyFallbackInput = ref<HTMLInputElement | null>(null)
 const SCOPE_TABS = ['matched', 'all'] as const
 
@@ -504,11 +514,12 @@ const episodesPanelId = computed(() => `subscription-episodes-panel-${props.subs
 const scopeTabId = (value: 'matched' | 'all') => `subscription-scope-${value}-${props.subscription.id}`
 
 const allGroupsCount = computed(() => (scope.value === 'matched' ? matchedTotal.value : allTotal.value))
+const visibleFacets = computed(() => facets.value.filter(facet => isFacetVisible(facet)))
 const limitReached = computed(() => items.value.length >= MAX_LOADED_ITEMS)
 const showLoadMore = computed(() => hasMore.value && !limitReached.value)
 const selectedFacet = computed(() =>
   selectedSubtitleGroup.value
-    ? facets.value.find(facet => facet.subtitle_group === selectedSubtitleGroup.value) || null
+    ? visibleFacets.value.find(facet => facet.subtitle_group === selectedSubtitleGroup.value) || null
     : null,
 )
 const selectedGroupTotal = computed(() => selectedFacet.value?.total_count ?? 0)
@@ -539,6 +550,14 @@ function facetCount(facet: SubscriptionSubtitleGroupFacet): number {
   return scope.value === 'matched' ? facet.matched_count : facet.total_count
 }
 
+function isFacetVisible(
+  facet: SubscriptionSubtitleGroupFacet,
+  targetScope: 'matched' | 'all' = scope.value,
+): boolean {
+  if (facet.total_count <= 0) return false
+  return targetScope === 'all' || facet.matched_count > 0
+}
+
 function formatPublishTime(value: string | null | undefined): string {
   if (!value) return '—'
   return formatBeijingTime(value)
@@ -565,6 +584,28 @@ function applyMetadata(data: SubscriptionEpisodesResponse) {
   allTotal.value = data.all_total
   total.value = data.total
   facets.value = data.subtitle_groups || []
+}
+
+function focusedSubtitleGroupOption(): string | null {
+  const active = document.activeElement
+  if (!(active instanceof HTMLElement)) return null
+  const list = rootRef.value?.querySelector('.ws-group-list')
+  if (!list || !list.contains(active)) return null
+  const item = active.closest<HTMLElement>('.ws-group-item')
+  if (!item || !list.contains(item)) return null
+  return item.dataset.subtitleGroup ?? ''
+}
+
+function focusAllSubtitleGroups() {
+  void nextTick(() => {
+    if (!alive) return
+    allGroupsButton.value?.focus({ preventScroll: true })
+  })
+}
+
+function clearHiddenSubtitleGroupSelection(restoreFocus: boolean) {
+  selectedSubtitleGroup.value = ''
+  if (restoreFocus) focusAllSubtitleGroups()
 }
 
 interface ScrollSnapshot {
@@ -610,13 +651,14 @@ function episodesRequest(
     .then(response => response.data)
 }
 
-function subtitleGroupDisappeared(data: SubscriptionEpisodesResponse): boolean {
-  return Boolean(
-    selectedSubtitleGroup.value &&
-      !(data.subtitle_groups || []).some(
-        facet => facet.subtitle_group === selectedSubtitleGroup.value,
-      ),
-  )
+function subtitleGroupHidden(
+  data: SubscriptionEpisodesResponse,
+  targetScope: 'matched' | 'all',
+  name: string,
+): boolean {
+  if (!name) return false
+  const facet = (data.subtitle_groups || []).find(item => item.subtitle_group === name)
+  return !facet || !isFacetVisible(facet, targetScope)
 }
 
 async function fetchEpisodes(options: FetchEpisodesOptions = {}) {
@@ -650,9 +692,16 @@ async function fetchEpisodes(options: FetchEpisodesOptions = {}) {
       const data = await episodesRequest(requestPage, signal)
       if (!alive || mySeq !== requestSeq || signal.aborted) return
 
-      // 当前字幕组已不存在（例如规则刷新后本地剧集变化）：回到全部字幕组并重新拉取。
-      if (subtitleGroupDisappeared(data)) {
-        selectedSubtitleGroup.value = ''
+      // 当前字幕组在当前范围下不再可见（例如规则刷新后 matched_count 归零）：
+      // 回到全部字幕组并重新拉取，保持列表/空态一致。
+      if (subtitleGroupHidden(data, scope.value, selectedSubtitleGroup.value)) {
+        const restoreFocus =
+          focusedSubtitleGroupOption() === selectedSubtitleGroup.value
+        applyMetadata(data)
+        items.value = []
+        page.value = 1
+        hasMore.value = false
+        clearHiddenSubtitleGroupSelection(restoreFocus)
         void fetchEpisodes({ silent, preserveLoaded })
         return
       }
@@ -687,10 +736,52 @@ async function fetchEpisodes(options: FetchEpisodesOptions = {}) {
 
 function selectScope(next: 'matched' | 'all') {
   if (scope.value === next) return
+  const selected = selectedSubtitleGroup.value
+  const selectedHidden =
+    selected !== '' &&
+    !facets.value.some(
+      facet => facet.subtitle_group === selected && isFacetVisible(facet, next),
+    )
+  const restoreFocus =
+    selectedHidden && focusedSubtitleGroupOption() === selected
   scope.value = next
+  if (selectedHidden) clearHiddenSubtitleGroupSelection(restoreFocus)
   page.value = 1
   hasMore.value = false
   void fetchEpisodes()
+}
+
+function handleGroupListKeydown(event: KeyboardEvent) {
+  if (!['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', 'Home', 'End'].includes(event.key)) {
+    return
+  }
+  const target = event.target
+  if (!(target instanceof HTMLElement) || !target.closest('.ws-group-item')) return
+  event.preventDefault()
+
+  const values = ['', ...visibleFacets.value.map(facet => facet.subtitle_group)]
+  const focused = focusedSubtitleGroupOption()
+  const current = focused ?? selectedSubtitleGroup.value
+  const currentIndex = Math.max(0, values.indexOf(current))
+  let nextIndex: number
+  if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+    nextIndex = (currentIndex + 1) % values.length
+  } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+    nextIndex = (currentIndex - 1 + values.length) % values.length
+  } else if (event.key === 'Home') {
+    nextIndex = 0
+  } else {
+    nextIndex = values.length - 1
+  }
+
+  const next = values[nextIndex] ?? ''
+  if (next !== selectedSubtitleGroup.value) selectSubtitleGroup(next)
+  void nextTick(() => {
+    const list = rootRef.value?.querySelector('.ws-group-list')
+    const buttons = Array.from(list?.querySelectorAll<HTMLButtonElement>('.ws-group-item') ?? [])
+    const nextButton = buttons.find(button => (button.dataset.subtitleGroup ?? '') === next)
+    nextButton?.focus({ preventScroll: true })
+  })
 }
 
 function handleTabKeydown(event: KeyboardEvent) {
@@ -718,6 +809,7 @@ function handleTabKeydown(event: KeyboardEvent) {
 
 function selectSubtitleGroup(name: string) {
   if (selectedSubtitleGroup.value === name) return
+  if (name && !visibleFacets.value.some(facet => facet.subtitle_group === name)) return
   selectedSubtitleGroup.value = name
   page.value = 1
   hasMore.value = false
@@ -727,7 +819,7 @@ function selectSubtitleGroup(name: string) {
 function viewAllEpisodes() {
   if (selectedSubtitleGroup.value) {
     const facet = facets.value.find(item => item.subtitle_group === selectedSubtitleGroup.value)
-    if (!facet || facet.total_count === 0) selectedSubtitleGroup.value = ''
+    if (!facet || !isFacetVisible(facet, 'all')) selectedSubtitleGroup.value = ''
   }
   scope.value = 'all'
   page.value = 1
@@ -757,8 +849,14 @@ async function loadMore() {
   try {
     const data = await episodesRequest(nextPage, signal)
     if (!alive || mySeq !== requestSeq || signal.aborted) return
-    if (subtitleGroupDisappeared(data)) {
-      selectedSubtitleGroup.value = ''
+    if (subtitleGroupHidden(data, scope.value, selectedSubtitleGroup.value)) {
+      const restoreFocus =
+        focusedSubtitleGroupOption() === selectedSubtitleGroup.value
+      applyMetadata(data)
+      items.value = []
+      page.value = 1
+      hasMore.value = false
+      clearHiddenSubtitleGroupSelection(restoreFocus)
       void fetchEpisodes({ silent: true, preserveLoaded: true })
       return
     }
@@ -978,17 +1076,6 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.ws-status-text {
-  color: var(--el-color-primary-dark-2);
-  font-size: 12px;
-  line-height: 1.4;
-  white-space: nowrap;
-
-  &--paused {
-    color: var(--el-text-color-secondary);
-  }
-}
-
 .ws-submeta {
   margin: 0;
   color: var(--el-text-color-secondary);
@@ -1075,7 +1162,8 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 
   &--paused {
-    color: var(--el-text-color-secondary);
+    color: var(--el-color-warning-dark-2);
+    font-weight: 600;
   }
 }
 
@@ -1504,7 +1592,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 10px 16px;
-  padding: 14px 8px 2px;
+  padding: 14px 8px 4px;
 }
 
 .ws-load-more-btn,
@@ -1682,7 +1770,8 @@ onBeforeUnmount(() => {
 
 .ws-danger--mobile {
   margin-top: 12px;
-  padding: 12px 16px 20px;
+  padding: 12px 16px 24px;
+  padding-bottom: max(24px, calc(env(safe-area-inset-bottom, 0px) + 12px));
 }
 
 .ws-danger-link {
@@ -1743,7 +1832,7 @@ onBeforeUnmount(() => {
   .ws-body {
     grid-template-columns: 160px minmax(0, 1fr);
     gap: 10px;
-    padding: 10px;
+    padding: 10px 10px 14px;
   }
 
   .ws-rulebar {
@@ -1841,7 +1930,7 @@ onBeforeUnmount(() => {
 
   .ws-body {
     display: block;
-    padding: 12px;
+    padding: 12px 12px 16px;
   }
 
   .ws-groups {
