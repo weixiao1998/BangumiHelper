@@ -91,6 +91,23 @@ export function getSeasonOptionsForYear(
   )
 }
 
+/**
+ * 切换年份时决定默认季度：优先保留当前已选季度（若在新年份可选），
+ * 否则优先回退到当前季，最后兜底新年的最后一个可选季度。
+ */
+export function pickPreferredSeason(
+  year: number,
+  selectedSeason: AnimeSeason,
+  now = new Date(),
+): AnimeSeason | undefined {
+  const options = getSeasonOptionsForYear(year, now)
+  if (options.length === 0) return undefined
+  if (options.some(option => option.value === selectedSeason)) return selectedSeason
+  const currentSeason = getCurrentSeason(now).season
+  if (options.some(option => option.value === currentSeason)) return currentSeason
+  return options[options.length - 1]?.value
+}
+
 /** 日历页可选年份：当前年及往前 CALENDAR_YEAR_SPAN 年，不包含未来年份。 */
 export function buildCalendarYearOptions(now = new Date(), span = CALENDAR_YEAR_SPAN): number[] {
   const currentYear = getCurrentSeason(now).year

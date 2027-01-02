@@ -84,6 +84,7 @@ import {
   getSeasonOptionsForYear,
   isAnimeSeason,
   isArrivedSeason,
+  pickPreferredSeason,
   resolveCalendarSelection,
   type AnimeSeason,
   type SeasonSelection,
@@ -237,15 +238,15 @@ async function refreshCalendar() {
   }
 }
 
-function queryString(value: unknown): string | undefined {
-  if (Array.isArray(value)) return queryString(value[0])
-  return typeof value === 'string' ? value : undefined
+function queryParamMatches(value: unknown, expected: string | undefined): boolean {
+  if (expected === undefined) return value === undefined
+  return typeof value === 'string' && value === expected
 }
 
 function calendarQueryMatches(selection: SeasonSelection): boolean {
   const target = calendarQueryForSelection(selection)
-  return queryString(route.query.year) === target.year
-    && queryString(route.query.season) === target.season
+  return queryParamMatches(route.query.year, target.year)
+    && queryParamMatches(route.query.season, target.season)
 }
 
 function buildCalendarQuery(selection: SeasonSelection): Record<string, string | string[]> {
@@ -281,10 +282,7 @@ function selectSeason(selection: SeasonSelection) {
 
 function handleYearChange(nextYear: number) {
   if (!yearOptions.value.includes(nextYear)) return
-  const options = getSeasonOptionsForYear(nextYear)
-  const nextSeason = options.some(option => option.value === season.value)
-    ? season.value
-    : options[0]?.value
+  const nextSeason = pickPreferredSeason(nextYear, season.value)
   if (!nextSeason) return
   selectSeason({ year: nextYear, season: nextSeason })
 }

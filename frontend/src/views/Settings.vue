@@ -153,6 +153,7 @@ import {
   buildHistoryYearOptions,
   getCurrentSeason,
   getSeasonOptionsForYear,
+  pickPreferredSeason,
   type AnimeSeason,
 } from '@/utils/season'
 
@@ -241,10 +242,8 @@ function clearRefreshStatus() {
 }
 
 function handleRefreshYearChange(year: number) {
-  const options = getSeasonOptionsForYear(year)
-  if (!options.some(option => option.value === refreshSeason.value)) {
-    refreshSeason.value = options[0]?.value ?? getCurrentSeason().season
-  }
+  const nextSeason = pickPreferredSeason(year, refreshSeason.value)
+  if (nextSeason) refreshSeason.value = nextSeason
   clearRefreshStatus()
 }
 

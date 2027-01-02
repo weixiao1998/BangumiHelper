@@ -231,7 +231,7 @@ function handleBack() {
     return
   }
   const selection = resolveCalendarSelection(route.query.year, route.query.season)
-  void router.push({
+  void router.replace({
     path: '/',
     query: calendarQueryForSelection(selection),
   })
