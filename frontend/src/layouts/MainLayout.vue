@@ -110,4 +110,34 @@ function handleLogout() {
   padding: 0;
   overflow-y: auto;
 }
+
+@media (max-width: 640px) {
+  .header {
+    gap: 8px;
+    padding: 0 12px;
+
+    .logo {
+      flex: 0 0 auto;
+      margin-right: 0;
+
+      span {
+        display: none;
+      }
+    }
+
+    .nav-menu {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .user-area {
+      flex: 0 0 auto;
+
+      .user-info .username {
+        display: none;
+      }
+    }
+  }
+}
 </style>

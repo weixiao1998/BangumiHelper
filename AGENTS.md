@@ -111,6 +111,7 @@ frontend/src/
 - **配置分层**: 引导配置（SECRET_KEY/DB_* 等）在 `.env`，改后需 `up -d` 重建容器；运行时配置（MIKAN_URL/代理/注册模式 等）存 DB，由管理 UI「系统设置」维护，即时生效；已弃用的 `mikan_username`/`mikan_password` 不再读写（旧 DB 行保留但不读取/不暴露）
 - **时间处理**: 后端统一使用 UTC 时间存储和传输，前端使用 `dayjs.utc().local()` 转为用户本地时间显示。时间工具函数位于 `app/core/utils.py`；当前番剧季度前后端统一按 `Asia/Shanghai` 判定（避免 UTC 月初 8 小时错位）
 - **日历季度选择与详情返回**: 前端统一用 `utils/season.ts` 按 Asia/Shanghai 与 冬→春→夏→秋 计算；日历与设置手动刷新只展示已到来季度（历史年四季，当前年截至当前季，无未来年/季），日历 `year/season` 与非当前季同步到 URL query（当前季不带参数，非法/未来参数以 `replace` 回退当前季）；从日历进入详情携带该 query，详情返回优先浏览器历史回退，无站内历史时回日历并沿用合法 query（不要把全局返回硬编码为日历）
+- **日历季度选择器与分组快速导航**: 日历季度选择使用可复用 `components/SeasonPicker.vue`（年份倒序分组、同年秋→夏→春→冬最近在前、仅展示已到来季度，状态仍以 URL query 为唯一来源、一次选择只发一次日历请求）；页头与分组之间按 `sortFromToday` 实际非空分组动态生成 `星期X · N` 快捷导航，在 `.main-content` 滚动容器内吸顶（sticky、滚动测量、scroll listener root 与点击滚动均以 `.main-content` 为准，不是 window），移动端不隐藏并支持单行横向滚动 chips、当前 chip 居中与 reduced-motion
 - **封面代理**: `GET /api/bangumi/{id}/cover` 免认证（`<img>` 无法携带 JWT header）；支持 `?w=`（64~1600）返回缩略图并缓存到 `{DATA_DIR}/covers`。列表/卡片用 `utils/cover.ts` 的 `coverThumb`/`coverSrcset` 按显示宽度取小图（避免浏览器把 1200px 原图大幅缩小导致线条发黑），详情页保持原图
 
 ## 详细文档索引
