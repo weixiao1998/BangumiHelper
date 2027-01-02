@@ -84,12 +84,28 @@ export function sortSeasonsByRecent(seasons: string[]): string[] {
     .map((entry) => entry.label)
 }
 
-export function getRecentSeasons(seasons: string[], limit = 2): { visible: string[]; hiddenCount: number } {
-  const safeLimit = Math.max(0, limit)
-  const sorted = sortSeasonsByRecent(seasons)
+export interface SeasonDisplayState {
+  all: string[]
+  visible: string[]
+  hasOverflow: boolean
+}
+
+/** 季度标签/浮层共用的展示状态：去重并按最新在前排序，默认仅展示最近两季。 */
+export function getSeasonDisplayState(seasons: string[], limit = 2): SeasonDisplayState {
+  const all = sortSeasonsByRecent(seasons)
+  const visible = all.slice(0, Math.max(0, limit))
   return {
-    visible: sorted.slice(0, safeLimit),
-    hiddenCount: Math.max(0, sorted.length - safeLimit),
+    all,
+    visible,
+    hasOverflow: all.length > visible.length,
+  }
+}
+
+export function getRecentSeasons(seasons: string[], limit = 2): { visible: string[]; hiddenCount: number } {
+  const { all, visible } = getSeasonDisplayState(seasons, limit)
+  return {
+    visible,
+    hiddenCount: Math.max(0, all.length - visible.length),
   }
 }
 
@@ -108,5 +124,21 @@ export function formatSeasons(seasons: string[]): string {
         .map((entry) => entry.season)
       return `${year} ${quarters.join('·')}`
     })
+    .join(' / ')
+}
+
+/** 按传入顺序格式化季度（用于已按最新在前的列表），同一年内连续季度合并为 "2026 冬·秋"。 */
+export function formatSeasonsInOrder(seasons: string[]): string {
+  const groups: { year: number; quarters: string[] }[] = []
+  for (const entry of parseSeasons(seasons)) {
+    const last = groups[groups.length - 1]
+    if (last && last.year === entry.year) {
+      last.quarters.push(entry.season)
+    } else {
+      groups.push({ year: entry.year, quarters: [entry.season] })
+    }
+  }
+  return groups
+    .map(({ year, quarters }) => `${year} ${quarters.join('·')}`)
     .join(' / ')
 }
