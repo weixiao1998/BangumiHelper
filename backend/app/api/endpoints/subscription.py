@@ -75,9 +75,14 @@ async def _get_user_subscription_for_episodes(
     return subscription
 
 
-def _subtitle_group_key(value: str | None) -> str:
+def _normalize_subtitle_group(value: str | None) -> str | None:
+    """剧集字幕组统一 trim，空白归一为 None，保证 items/facets/筛选一致。"""
     normalized = (value or "").strip()
-    return normalized or UNKNOWN_SUBTITLE_GROUP
+    return normalized or None
+
+
+def _subtitle_group_key(value: str | None) -> str:
+    return _normalize_subtitle_group(value) or UNKNOWN_SUBTITLE_GROUP
 
 
 def _resolve_subtitle_group_key(raw_value: str | None, bangumi: Bangumi | None) -> str | None:
@@ -197,7 +202,7 @@ def build_subscription_episodes_response(
         SubscriptionEpisodeItem(
             id=episode.id,
             title=episode.title,
-            subtitle_group=episode.subtitle_group,
+            subtitle_group=_normalize_subtitle_group(episode.subtitle_group),
             file_size=episode.file_size,
             published_at=episode.publish_time,
             magnet_url=episode.magnet_url,

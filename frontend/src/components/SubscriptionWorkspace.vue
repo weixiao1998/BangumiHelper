@@ -1,5 +1,5 @@
 <template>
-  <div class="ws" :class="{ 'ws--mobile': mobile }" @click.stop>
+  <div ref="rootRef" class="ws" :class="{ 'ws--mobile': mobile }" @click.stop>
     <header
       class="ws-header"
       :class="{ 'ws-header--mobile': mobile }"
@@ -52,7 +52,7 @@
           <el-switch
             :model-value="status === 1"
             :loading="statusPending"
-            :disabled="statusPending || deletePending"
+            :disabled="statusPending || deleting || deleteLocked"
             aria-label="订阅启用状态"
             @change="handleStatusChange"
           />
@@ -73,7 +73,7 @@
             <el-button
               :id="editRulesButtonId"
               class="ws-edit-btn"
-              :disabled="statusPending || deletePending"
+              :disabled="statusPending || deleting || deleteLocked"
               @click="emit('edit-rules')"
             >
               <el-icon aria-hidden="true"><Edit /></el-icon>
@@ -115,19 +115,25 @@
             <button
               type="button"
               class="ws-danger-link"
-              :disabled="deletePending || statusPending"
-              :aria-busy="deletePending"
-              @click="handleUnsubscribe"
+              :disabled="deleting || deleteLocked || statusPending"
+              :aria-busy="deleting"
+              @click="emit('unsubscribe')"
             >
               <el-icon aria-hidden="true"><Delete /></el-icon>
-              <span>{{ deletePending ? '取消中…' : '取消订阅' }}</span>
+              <span>{{ deleting ? '取消中…' : '取消订阅' }}</span>
             </button>
           </div>
         </aside>
 
         <div class="ws-main">
           <div class="ws-list-head">
-            <div class="ws-tabs" role="tablist" aria-label="剧集范围">
+            <div
+              class="ws-tabs"
+              role="tablist"
+              aria-label="剧集范围"
+              aria-orientation="horizontal"
+              @keydown="handleTabKeydown"
+            >
               <button
                 :id="scopeTabId('matched')"
                 type="button"
@@ -165,13 +171,26 @@
             class="ws-list"
             role="tabpanel"
             :aria-labelledby="scope === 'matched' ? scopeTabId('matched') : scopeTabId('all')"
-            :aria-busy="tableLoading || loadingMore"
+            :aria-busy="tableLoading || loadingMore || baseRefreshPending"
           >
-            <div v-if="copyError" class="ws-inline-error" role="alert">
-              <span>{{ copyError }}</span>
-              <button type="button" class="ws-inline-error__close" aria-label="关闭提示" @click="copyError = ''">
-                <el-icon><Close /></el-icon>
-              </button>
+            <div v-if="copyError" class="ws-copy-error" role="alert">
+              <div class="ws-copy-error__head">
+                <span>{{ copyError }}</span>
+                <button type="button" class="ws-inline-error__close" aria-label="关闭提示" @click="closeCopyError">
+                  <el-icon><Close /></el-icon>
+                </button>
+              </div>
+              <input
+                v-if="copyFallbackUrl"
+                ref="copyFallbackInput"
+                class="ws-copy-error__input"
+                type="text"
+                readonly
+                :value="copyFallbackUrl"
+                aria-label="待手动复制的磁力链接"
+                @focus="selectCopyFallback"
+                @click="selectCopyFallback"
+              />
             </div>
 
             <div v-if="tableLoading" class="ws-skeleton" aria-label="正在加载剧集" aria-live="polite">
@@ -216,10 +235,37 @@
               </button>
             </div>
 
+            <div v-else-if="groupMatchedEmpty" class="ws-state">
+              <el-icon class="ws-state__icon" aria-hidden="true"><Filter /></el-icon>
+              <p class="ws-state__title">当前规则在该字幕组无命中</p>
+              <p class="ws-state__desc">
+                该字幕组在本地有 {{ selectedGroupTotal }} 条剧集，但当前生效规则没有命中任何一条。
+              </p>
+              <button type="button" class="ws-state__btn ws-state__btn--primary" @click="viewAllEpisodes">
+                查看全部剧集
+              </button>
+            </div>
+
             <div v-else-if="emptySubtitleGroup" class="ws-state">
+              <el-icon class="ws-state__icon" aria-hidden="true"><Film /></el-icon>
               <p class="ws-state__title">该字幕组下暂无剧集</p>
               <button type="button" class="ws-state__btn" @click="selectSubtitleGroup('')">
                 查看全部字幕组
+              </button>
+            </div>
+
+            <div v-else-if="total === 0" class="ws-state">
+              <p class="ws-state__title">当前筛选下暂无剧集</p>
+              <button
+                v-if="selectedSubtitleGroup"
+                type="button"
+                class="ws-state__btn"
+                @click="selectSubtitleGroup('')"
+              >
+                查看全部字幕组
+              </button>
+              <button v-else type="button" class="ws-state__btn" @click="viewAllEpisodes">
+                查看全部剧集
               </button>
             </div>
 
@@ -285,7 +331,12 @@
 
               <div v-if="loadMoreError" class="ws-load-more-error" role="alert">
                 <span>{{ loadMoreError }}</span>
-                <button type="button" class="ws-state__btn" :disabled="loadingMore" @click="loadMore">
+                <button
+                  type="button"
+                  class="ws-state__btn"
+                  :disabled="loadingMore || baseRefreshPending"
+                  @click="loadMore"
+                >
                   重试
                 </button>
               </div>
@@ -295,8 +346,8 @@
                   v-if="showLoadMore"
                   type="button"
                   class="ws-load-more-btn"
-                  :disabled="loadingMore"
-                  :aria-busy="loadingMore"
+                  :disabled="loadingMore || baseRefreshPending"
+                  :aria-busy="loadingMore || baseRefreshPending"
                   @click="loadMore"
                 >
                   <el-icon v-if="loadingMore" class="is-loading" aria-hidden="true"><Loading /></el-icon>
@@ -327,12 +378,12 @@
         <button
           type="button"
           class="ws-danger-link"
-          :disabled="deletePending || statusPending"
-          :aria-busy="deletePending"
-          @click="handleUnsubscribe"
+          :disabled="deleting || deleteLocked || statusPending"
+          :aria-busy="deleting"
+          @click="emit('unsubscribe')"
         >
           <el-icon aria-hidden="true"><Delete /></el-icon>
-          <span>{{ deletePending ? '取消中…' : '取消订阅' }}</span>
+          <span>{{ deleting ? '取消中…' : '取消订阅' }}</span>
         </button>
       </div>
     </div>
@@ -341,8 +392,8 @@
 
 <script setup lang="ts">
 import axios from 'axios'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { bangumiApi, subscriptionApi } from '@/api'
 import FilterRuleSummary from '@/components/FilterRuleSummary.vue'
 import type {
@@ -365,14 +416,15 @@ const props = defineProps<{
   group: SubscriptionGroup | null
   mobile: boolean
   refreshToken: number
+  deleting: boolean
+  deleteLocked: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'edit-rules'): void
+  (e: 'unsubscribe'): void
   (e: 'updated', subscription: Subscription): void
-  (e: 'unsubscribed', subscription: Subscription): void
-  (e: 'confirm-visibility', visible: boolean): void
 }>()
 
 const scope = ref<'matched' | 'all'>('matched')
@@ -386,16 +438,22 @@ const page = ref(1)
 const hasMore = ref(false)
 const tableLoading = ref(true)
 const loadingMore = ref(false)
+const baseRefreshPending = ref(false)
 const listError = ref('')
 const loadMoreError = ref('')
 const copyError = ref('')
+const copyFallbackUrl = ref('')
 const refreshLoading = ref(false)
 const refreshError = ref('')
 const status = ref(props.subscription.status)
 const statusPending = ref(false)
-const deletePending = ref(false)
+const rootRef = ref<HTMLElement | null>(null)
+const copyFallbackInput = ref<HTMLInputElement | null>(null)
+const SCOPE_TABS = ['matched', 'all'] as const
 
 let requestSeq = 0
+let refreshSeq = 0
+let alive = true
 let controller: AbortController | null = null
 
 const groupName = computed(
@@ -448,16 +506,33 @@ const scopeTabId = (value: 'matched' | 'all') => `subscription-scope-${value}-${
 const allGroupsCount = computed(() => (scope.value === 'matched' ? matchedTotal.value : allTotal.value))
 const limitReached = computed(() => items.value.length >= MAX_LOADED_ITEMS)
 const showLoadMore = computed(() => hasMore.value && !limitReached.value)
+const selectedFacet = computed(() =>
+  selectedSubtitleGroup.value
+    ? facets.value.find(facet => facet.subtitle_group === selectedSubtitleGroup.value) || null
+    : null,
+)
+const selectedGroupTotal = computed(() => selectedFacet.value?.total_count ?? 0)
 const matchedEmpty = computed(
   () => scope.value === 'matched' && matchedTotal.value === 0 && allTotal.value > 0,
 )
 const localEmpty = computed(() => allTotal.value === 0)
+const groupMatchedEmpty = computed(
+  () =>
+    scope.value === 'matched' &&
+    selectedSubtitleGroup.value !== '' &&
+    !localEmpty.value &&
+    !matchedEmpty.value &&
+    total.value === 0 &&
+    selectedGroupTotal.value > 0,
+)
 const emptySubtitleGroup = computed(
   () =>
     !localEmpty.value &&
     !matchedEmpty.value &&
+    !groupMatchedEmpty.value &&
     total.value === 0 &&
-    selectedSubtitleGroup.value !== '',
+    selectedSubtitleGroup.value !== '' &&
+    (selectedFacet.value === null || selectedGroupTotal.value === 0),
 )
 
 function facetCount(facet: SubscriptionSubtitleGroupFacet): number {
@@ -485,84 +560,127 @@ function isCancelError(error: unknown): boolean {
   return axios.isCancel(error) || (error as { code?: string } | null)?.code === 'ERR_CANCELED'
 }
 
-function applyResponse(data: SubscriptionEpisodesResponse, append: boolean) {
+function applyMetadata(data: SubscriptionEpisodesResponse) {
   matchedTotal.value = data.matched_total
   allTotal.value = data.all_total
   total.value = data.total
   facets.value = data.subtitle_groups || []
-  hasMore.value = data.has_more
-  page.value = data.page
-  if (append) {
-    const seen = new Set(items.value.map(item => item.id))
-    const merged = [...items.value]
-    for (const item of data.items) {
-      if (seen.has(item.id)) continue
-      seen.add(item.id)
-      merged.push(item)
-    }
-    items.value = merged.slice(0, MAX_LOADED_ITEMS)
-    if (merged.length >= MAX_LOADED_ITEMS) hasMore.value = false
-  } else {
-    items.value = data.items
+}
+
+interface ScrollSnapshot {
+  mainTop: number
+  innerTop: number
+}
+
+interface FetchEpisodesOptions {
+  silent?: boolean
+  preserveLoaded?: boolean
+}
+
+function captureScroll(): ScrollSnapshot {
+  const main = document.querySelector<HTMLElement>('.main-content')
+  const inner = rootRef.value?.querySelector<HTMLElement>('.ws-scroll--mobile') ?? null
+  return {
+    mainTop: main?.scrollTop ?? 0,
+    innerTop: inner?.scrollTop ?? 0,
   }
 }
 
-async function fetchEpisodes(options: { append?: boolean; silent?: boolean } = {}) {
-  const append = options.append === true
-  const silent = options.silent === true
-  const targetPage = append ? page.value + 1 : 1
+async function restoreScroll(snapshot: ScrollSnapshot) {
+  await nextTick()
+  if (!alive) return
+  const main = document.querySelector<HTMLElement>('.main-content')
+  if (main) main.scrollTop = snapshot.mainTop
+  const inner = rootRef.value?.querySelector<HTMLElement>('.ws-scroll--mobile')
+  if (inner) inner.scrollTop = snapshot.innerTop
+}
 
-  if (!append) {
-    controller?.abort()
-    controller = new AbortController()
-  }
-  const mySeq = ++requestSeq
-  const signal = controller?.signal
-
-  if (append) {
-    loadingMore.value = true
-    loadMoreError.value = ''
-  } else {
-    listError.value = ''
-    loadMoreError.value = ''
-    if (!silent) tableLoading.value = true
-  }
-
-  try {
-    const response = await subscriptionApi.episodes(props.subscription.id, {
+function episodesRequest(
+  requestPage: number,
+  signal: AbortSignal,
+): Promise<SubscriptionEpisodesResponse> {
+  return subscriptionApi
+    .episodes(props.subscription.id, {
       scope: scope.value,
       subtitle_group: selectedSubtitleGroup.value || undefined,
-      page: targetPage,
+      page: requestPage,
       page_size: PAGE_SIZE,
       signal,
     })
-    if (mySeq !== requestSeq) return
-    const data = response.data
+    .then(response => response.data)
+}
 
-    // 当前字幕组已不存在（例如规则刷新后本地剧集变化）：回到全部字幕组并重新拉取。
-    if (
-      selectedSubtitleGroup.value &&
+function subtitleGroupDisappeared(data: SubscriptionEpisodesResponse): boolean {
+  return Boolean(
+    selectedSubtitleGroup.value &&
       !(data.subtitle_groups || []).some(
         facet => facet.subtitle_group === selectedSubtitleGroup.value,
-      )
-    ) {
-      selectedSubtitleGroup.value = ''
-      void fetchEpisodes({ silent: silent || append })
-      return
+      ),
+  )
+}
+
+async function fetchEpisodes(options: FetchEpisodesOptions = {}) {
+  if (!alive) return
+  const silent = options.silent === true
+  const preserveLoaded = options.preserveLoaded === true
+  const desiredLoadedCount = preserveLoaded
+    ? Math.min(MAX_LOADED_ITEMS, Math.max(PAGE_SIZE, items.value.length))
+    : PAGE_SIZE
+  const targetPages = Math.max(1, Math.ceil(desiredLoadedCount / PAGE_SIZE))
+  const scrollSnapshot = silent && preserveLoaded ? captureScroll() : null
+
+  controller?.abort()
+  controller = new AbortController()
+  const { signal } = controller
+  const mySeq = ++requestSeq
+  baseRefreshPending.value = true
+  loadingMore.value = false
+  loadMoreError.value = ''
+  listError.value = ''
+
+  if (!silent) tableLoading.value = true
+
+  try {
+    const accumulated: SubscriptionEpisodeItem[] = []
+    const seenIds = new Set<number>()
+    let lastData: SubscriptionEpisodesResponse | null = null
+    let fetchedPages = 0
+
+    for (let requestPage = 1; requestPage <= targetPages; requestPage += 1) {
+      const data = await episodesRequest(requestPage, signal)
+      if (!alive || mySeq !== requestSeq || signal.aborted) return
+
+      // 当前字幕组已不存在（例如规则刷新后本地剧集变化）：回到全部字幕组并重新拉取。
+      if (subtitleGroupDisappeared(data)) {
+        selectedSubtitleGroup.value = ''
+        void fetchEpisodes({ silent, preserveLoaded })
+        return
+      }
+
+      for (const item of data.items) {
+        if (seenIds.has(item.id)) continue
+        seenIds.add(item.id)
+        accumulated.push(item)
+        if (accumulated.length >= MAX_LOADED_ITEMS) break
+      }
+      lastData = data
+      fetchedPages = requestPage
+      if (!data.has_more || accumulated.length >= MAX_LOADED_ITEMS) break
     }
 
-    applyResponse(data, append)
+    if (!lastData) return
+    applyMetadata(lastData)
+    items.value = accumulated.slice(0, MAX_LOADED_ITEMS)
+    page.value = fetchedPages
+    hasMore.value = lastData.has_more && accumulated.length < MAX_LOADED_ITEMS
+    if (scrollSnapshot) await restoreScroll(scrollSnapshot)
   } catch (error) {
-    if (isCancelError(error) || mySeq !== requestSeq) return
-    if (append) {
-      loadMoreError.value = '加载更多失败，请重试'
-    } else {
-      listError.value = '剧集列表加载失败'
-    }
+    if (!alive || isCancelError(error) || mySeq !== requestSeq) return
+    listError.value = '剧集列表加载失败'
   } finally {
-    if (mySeq === requestSeq) {
+    if (alive && mySeq === requestSeq) {
       tableLoading.value = false
-      loadingMore.value = false
+      baseRefreshPending.value = false
     }
   }
 }
@@ -573,6 +691,29 @@ function selectScope(next: 'matched' | 'all') {
   page.value = 1
   hasMore.value = false
   void fetchEpisodes()
+}
+
+function handleTabKeydown(event: KeyboardEvent) {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+
+  const currentIndex = Math.max(0, SCOPE_TABS.indexOf(scope.value))
+  let nextIndex: number
+  if (event.key === 'ArrowLeft') {
+    nextIndex = (currentIndex - 1 + SCOPE_TABS.length) % SCOPE_TABS.length
+  } else if (event.key === 'ArrowRight') {
+    nextIndex = (currentIndex + 1) % SCOPE_TABS.length
+  } else if (event.key === 'Home') {
+    nextIndex = 0
+  } else {
+    nextIndex = SCOPE_TABS.length - 1
+  }
+
+  const next = SCOPE_TABS[nextIndex]
+  if (scope.value !== next) selectScope(next)
+  void nextTick(() => {
+    document.getElementById(scopeTabId(next))?.focus()
+  })
 }
 
 function selectSubtitleGroup(name: string) {
@@ -595,27 +736,72 @@ function viewAllEpisodes() {
 }
 
 async function loadMore() {
-  if (loadingMore.value || !showLoadMore.value || limitReached.value) return
-  await fetchEpisodes({ append: true })
+  if (
+    !alive ||
+    loadingMore.value ||
+    baseRefreshPending.value ||
+    !showLoadMore.value ||
+    limitReached.value
+  ) {
+    return
+  }
+
+  controller?.abort()
+  controller = new AbortController()
+  const { signal } = controller
+  const mySeq = ++requestSeq
+  const nextPage = page.value + 1
+  loadingMore.value = true
+  loadMoreError.value = ''
+
+  try {
+    const data = await episodesRequest(nextPage, signal)
+    if (!alive || mySeq !== requestSeq || signal.aborted) return
+    if (subtitleGroupDisappeared(data)) {
+      selectedSubtitleGroup.value = ''
+      void fetchEpisodes({ silent: true, preserveLoaded: true })
+      return
+    }
+    applyMetadata(data)
+    const seen = new Set(items.value.map(item => item.id))
+    const merged = [...items.value]
+    for (const item of data.items) {
+      if (seen.has(item.id)) continue
+      seen.add(item.id)
+      merged.push(item)
+    }
+    items.value = merged.slice(0, MAX_LOADED_ITEMS)
+    page.value = data.page
+    hasMore.value = data.has_more && merged.length < MAX_LOADED_ITEMS
+  } catch (error) {
+    if (!alive || isCancelError(error) || mySeq !== requestSeq) return
+    loadMoreError.value = '加载更多失败，请重试'
+  } finally {
+    if (alive && mySeq === requestSeq) loadingMore.value = false
+  }
 }
 
 async function handleRefreshEpisodes() {
-  if (refreshLoading.value) return
+  if (!alive || refreshLoading.value) return
+  const myRefreshSeq = ++refreshSeq
   refreshLoading.value = true
   refreshError.value = ''
   try {
     await bangumiApi.refreshEpisodes(props.subscription.bangumi.id)
+    // 刷新请求期间组件可能已关闭/卸载：不得再发起新的列表请求。
+    if (!alive || myRefreshSeq !== refreshSeq) return
     ElMessage.success('剧集已刷新')
     await fetchEpisodes()
   } catch {
+    if (!alive || myRefreshSeq !== refreshSeq) return
     refreshError.value = '刷新剧集失败，请重试'
   } finally {
-    refreshLoading.value = false
+    if (alive && myRefreshSeq === refreshSeq) refreshLoading.value = false
   }
 }
 
 async function handleStatusChange(value: string | number | boolean) {
-  if (statusPending.value || deletePending.value) return
+  if (statusPending.value || props.deleting || props.deleteLocked) return
   const nextStatus = value ? 1 : 0
   const previousStatus = status.value
   status.value = nextStatus
@@ -633,48 +819,31 @@ async function handleStatusChange(value: string | number | boolean) {
   }
 }
 
-async function handleUnsubscribe() {
-  if (deletePending.value || statusPending.value) return
-  emit('confirm-visibility', true)
-  try {
-    await ElMessageBox.confirm(
-      `确定取消订阅「${props.subscription.bangumi.name}」？`,
-      '取消订阅',
-      {
-        type: 'warning',
-        confirmButtonText: '取消订阅',
-        cancelButtonText: '保留',
-      },
-    )
-  } catch {
-    return
-  } finally {
-    emit('confirm-visibility', false)
-  }
-
-  deletePending.value = true
-  try {
-    await subscriptionApi.delete(props.subscription.id)
-    ElMessage.success('取消订阅成功')
-    emit('unsubscribed', props.subscription)
-  } catch {
-    // Error handled by interceptor; keep card and workspace.
-  } finally {
-    deletePending.value = false
-  }
-}
-
 async function copyMagnet(item: SubscriptionEpisodeItem) {
   if (!item.magnet_url) return
   copyError.value = ''
+  copyFallbackUrl.value = ''
   try {
     if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
     await navigator.clipboard.writeText(item.magnet_url)
     ElMessage.success('磁力链接已复制到剪贴板')
   } catch {
-    copyError.value = '复制失败，请手动复制磁力链接'
+    copyError.value = '复制失败，请手动选择以下磁力链接复制'
+    copyFallbackUrl.value = item.magnet_url
     ElMessage.error(copyError.value)
+    await nextTick()
+    copyFallbackInput.value?.focus()
+    copyFallbackInput.value?.select()
   }
+}
+
+function selectCopyFallback(event: Event) {
+  ;(event.target as HTMLInputElement).select()
+}
+
+function closeCopyError() {
+  copyError.value = ''
+  copyFallbackUrl.value = ''
 }
 
 function downloadTorrent(item: SubscriptionEpisodeItem) {
@@ -693,7 +862,7 @@ watch(
   () => props.refreshToken,
   () => {
     // 规则/订阅设置保存后静默重拉摘要与当前列表，保持当前 tab、字幕组与滚动位置。
-    void fetchEpisodes({ silent: true })
+    void fetchEpisodes({ silent: true, preserveLoaded: true })
   },
 )
 
@@ -702,6 +871,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  alive = false
+  refreshSeq += 1
   requestSeq += 1
   controller?.abort()
   controller = null
@@ -1130,11 +1301,10 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.ws-inline-error {
+.ws-copy-error {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  gap: 6px;
   margin-bottom: 8px;
   padding: 8px 10px;
   border: 1px solid var(--el-color-danger-light-7);
@@ -1143,6 +1313,34 @@ onBeforeUnmount(() => {
   color: var(--el-color-danger);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.ws-copy-error__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ws-copy-error__input {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid var(--el-color-danger-light-5);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--el-text-color-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  user-select: text;
+
+  &:focus {
+    outline: 2px solid var(--el-color-danger-light-5);
+    outline-offset: 1px;
+  }
 }
 
 .ws-inline-error__close {

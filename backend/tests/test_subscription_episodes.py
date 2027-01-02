@@ -1,14 +1,18 @@
 """订阅剧集只读接口测试：分页、分面、规则来源、归属校验与排序去重。"""
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from fastapi import HTTPException
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.api.endpoints import subscription as subscription_endpoint
 from app.api.endpoints.auth import get_current_active_user
 from app.core.constants import FilterMode
-from app.core.database import get_async_session
+from app.core.database import Base, get_async_session
 from app.main import app
 from app.models.models import Bangumi, BangumiFilter, Episode, Subscription, SubscriptionGroup, User
 from app.schemas.schemas import SubscriptionEpisodesResponse
@@ -169,10 +173,52 @@ def test_subtitle_group_filter_accepts_name_and_id() -> None:
     assert [item.id for item in by_id.items] == [4]
     assert by_id.total == 1
 
+    by_full_id = subscription_endpoint.build_subscription_episodes_response(
+        sub, episodes, scope="all", subtitle_group="200:组B", page=1, page_size=10
+    )
+    assert [item.id for item in by_full_id.items] == [4, 3]
+    assert by_full_id.total == 2
+
     unknown = subscription_endpoint.build_subscription_episodes_response(
         sub, episodes, scope="all", subtitle_group="未知字幕组", page=1, page_size=10
     )
     assert [item.id for item in unknown.items] == [5]
+
+
+def test_whitespace_and_blank_subtitle_groups_are_normalized_consistently() -> None:
+    sub = _subscription(mode=FilterMode.INHERIT, group=_group())
+    episodes = [
+        _episode(1, subtitle_group="  组A  ", publish_time=datetime(2027, 1, 2, 11, 0, 0)),
+        _episode(2, subtitle_group="   ", publish_time=datetime(2027, 1, 2, 10, 0, 0)),
+        _episode(3, subtitle_group="", publish_time=datetime(2027, 1, 2, 9, 0, 0)),
+        _episode(4, subtitle_group=None, publish_time=datetime(2027, 1, 2, 8, 0, 0)),
+    ]
+
+    response = subscription_endpoint.build_subscription_episodes_response(
+        sub, episodes, scope="all", page=1, page_size=10
+    )
+    by_id = {item.id: item for item in response.items}
+    assert by_id[1].subtitle_group == "组A"
+    assert by_id[2].subtitle_group is None
+    assert by_id[3].subtitle_group is None
+    assert by_id[4].subtitle_group is None
+
+    facets = {facet.subtitle_group: facet for facet in response.subtitle_groups}
+    assert set(facets) == {"组A", "未知字幕组"}
+    assert facets["组A"].total_count == 1
+    assert facets["未知字幕组"].total_count == 3
+
+    filtered = subscription_endpoint.build_subscription_episodes_response(
+        sub, episodes, scope="all", subtitle_group=" 组A ", page=1, page_size=10
+    )
+    assert [item.id for item in filtered.items] == [1]
+    assert filtered.items[0].subtitle_group == "组A"
+
+    unknown = subscription_endpoint.build_subscription_episodes_response(
+        sub, episodes, scope="all", subtitle_group="未知字幕组", page=1, page_size=10
+    )
+    assert [item.id for item in unknown.items] == [2, 3, 4]
+    assert all(item.subtitle_group is None for item in unknown.items)
 
 
 def test_filter_mode_mapping_inherit_custom_none_and_stale_custom_ignored() -> None:
@@ -260,6 +306,22 @@ def test_response_serializes_published_at_as_utc_z() -> None:
     assert payload["items"][0]["published_at"] == "2027-01-02T09:00:00Z"
 
 
+def test_aware_non_utc_publish_time_normalized_to_utc_and_ordered() -> None:
+    sub = _subscription(mode=FilterMode.INHERIT, group=_group())
+    episodes = [
+        # +08:00 的 17:00 == UTC 09:00，应排在 UTC 10:00 之后
+        _episode(1, publish_time=datetime(2027, 1, 2, 17, 0, 0, tzinfo=timezone(timedelta(hours=8)))),
+        _episode(2, publish_time=datetime(2027, 1, 2, 10, 0, 0)),
+    ]
+    response = subscription_endpoint.build_subscription_episodes_response(
+        sub, episodes, scope="all", page=1, page_size=10
+    )
+    assert [item.id for item in response.items] == [2, 1]
+    payload = response.model_dump(mode="json")
+    assert payload["items"][0]["published_at"] == "2027-01-02T10:00:00Z"
+    assert payload["items"][1]["published_at"] == "2027-01-02T09:00:00Z"
+
+
 class _FakeResult:
     def __init__(self, row):
         self._row = row
@@ -310,7 +372,6 @@ async def test_endpoint_owner_can_read_episodes_and_other_user_gets_404() -> Non
     assert session.queries == 2
 
     other_user_session = _FakeEpisodeSession(None, [])
-    from fastapi import HTTPException
 
     with pytest.raises(HTTPException) as exc_info:
         await subscription_endpoint.get_subscription_episodes(
@@ -382,11 +443,33 @@ async def test_http_endpoint_rejects_page_size_over_50_and_non_owner() -> None:
     app.dependency_overrides[get_async_session] = _override_session
     app.dependency_overrides[get_current_active_user] = _override_user
     try:
+        for invalid_query in (
+            {"page_size": "51"},
+            {"page_size": "0"},
+            {"page": "0"},
+            {"scope": "invalid"},
+        ):
+            status_code, payload = await _asgi_request(
+                "GET", "/api/subscriptions/1/episodes", invalid_query
+            )
+            assert status_code == 422, invalid_query
+            assert payload is not None
+
         status_code, payload = await _asgi_request(
-            "GET", "/api/subscriptions/1/episodes", {"page_size": "51"}
+            "GET", "/api/subscriptions/1/episodes", {"page_size": "50"}
         )
-        assert status_code == 422
-        assert payload is not None
+        assert status_code == 200
+        assert payload["page_size"] == 50
+        assert payload["total"] == 5
+
+        status_code, payload = await _asgi_request(
+            "GET",
+            "/api/subscriptions/1/episodes",
+            {"scope": "all", "subtitle_group": "200:组B"},
+        )
+        assert status_code == 200
+        assert [item["id"] for item in payload["items"]] == [4, 3]
+        assert payload["total"] == 2
 
         status_code, payload = await _asgi_request(
             "GET", "/api/subscriptions/1/episodes", {"scope": "all", "page_size": "2", "page": "2"}
@@ -429,6 +512,188 @@ async def test_http_endpoint_requires_auth() -> None:
         status_code, payload = await _asgi_request("GET", "/api/subscriptions/1/episodes")
         assert status_code == 401
         assert payload is not None
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+
+
+@pytest.fixture
+async def sqlite_session_factory(tmp_path):
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'subscription_episodes.db'}",
+        poolclass=NullPool,
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_foreign_keys(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+
+
+async def _seed_real_session(factory) -> dict[str, int]:
+    async with factory() as session:
+        owner = User(
+            username="owner",
+            email="owner@example.com",
+            hashed_password="x",
+            is_active=True,
+            is_admin=False,
+        )
+        other = User(
+            username="other",
+            email="other@example.com",
+            hashed_password="x",
+            is_active=True,
+            is_admin=False,
+        )
+        session.add_all([owner, other])
+        await session.flush()
+
+        group = SubscriptionGroup(user_id=owner.id, name="默认订阅组", status=1)
+        bangumi = Bangumi(
+            name="真实会话番剧",
+            keyword="real-session-test",
+            subtitle_groups="100:组A,200:组B",
+        )
+        session.add_all([group, bangumi])
+        await session.flush()
+
+        subscription = Subscription(
+            user_id=owner.id,
+            group_id=group.id,
+            bangumi_id=bangumi.id,
+            status=1,
+            filter_mode=FilterMode.INHERIT,
+        )
+        session.add(subscription)
+        await session.flush()
+
+        session.add_all(
+            [
+                Episode(
+                    bangumi_id=bangumi.id,
+                    title="[  组A  ] 第 02 话",
+                    episode_number=2,
+                    subtitle_group="  组A  ",
+                    publish_time=datetime(2027, 1, 2, 12, 0, 0),
+                ),
+                Episode(
+                    bangumi_id=bangumi.id,
+                    title="[组A] 第 01 话",
+                    episode_number=1,
+                    subtitle_group="组A",
+                    publish_time=datetime(2027, 1, 1, 12, 0, 0),
+                ),
+                Episode(
+                    bangumi_id=bangumi.id,
+                    title="[未知] 第 03 话",
+                    episode_number=3,
+                    subtitle_group="   ",
+                    publish_time=datetime(2027, 1, 3, 12, 0, 0),
+                ),
+            ]
+        )
+        await session.commit()
+        return {
+            "owner_id": owner.id,
+            "other_id": other.id,
+            "subscription_id": subscription.id,
+        }
+
+
+@pytest.mark.asyncio
+async def test_real_async_session_permission_404_and_normalized_items(sqlite_session_factory) -> None:
+    ids = await _seed_real_session(sqlite_session_factory)
+    owner = User(id=ids["owner_id"], username="owner", email="owner@example.com", hashed_password="x")
+    other = User(id=ids["other_id"], username="other", email="other@example.com", hashed_password="x")
+
+    async with sqlite_session_factory() as session:
+        result = await subscription_endpoint.get_subscription_episodes(
+            subscription_id=ids["subscription_id"],
+            scope="all",
+            subtitle_group=None,
+            page=1,
+            page_size=10,
+            session=session,
+            current_user=owner,
+        )
+    assert isinstance(result, SubscriptionEpisodesResponse)
+    assert result.all_total == 3
+    assert result.matched_total == 3
+    assert [item.title for item in result.items] == [
+        "[未知] 第 03 话",
+        "[  组A  ] 第 02 话",
+        "[组A] 第 01 话",
+    ]
+    assert result.items[0].subtitle_group is None
+    assert result.items[1].subtitle_group == "组A"
+    facets = {facet.subtitle_group: facet for facet in result.subtitle_groups}
+    assert facets["组A"].total_count == 2
+    assert facets["未知字幕组"].total_count == 1
+
+    # 非所有者查询返回 404（真实 AsyncSession 下按 user_id 过滤）
+    async with sqlite_session_factory() as session:
+        with pytest.raises(HTTPException) as exc_info:
+            await subscription_endpoint.get_subscription_episodes(
+                subscription_id=ids["subscription_id"],
+                scope="matched",
+                subtitle_group=None,
+                page=1,
+                page_size=10,
+                session=session,
+                current_user=other,
+            )
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_real_async_session_http_owner_and_non_owner_404(sqlite_session_factory) -> None:
+    ids = await _seed_real_session(sqlite_session_factory)
+    owner = User(id=ids["owner_id"], username="owner", email="owner@example.com", hashed_password="x")
+    other = User(id=ids["other_id"], username="other", email="other@example.com", hashed_password="x")
+
+    async def _override_session():
+        async with sqlite_session_factory() as session:
+            yield session
+
+    previous_overrides = dict(app.dependency_overrides)
+    app.dependency_overrides[get_async_session] = _override_session
+    try:
+        async def _override_owner():
+            return owner
+
+        app.dependency_overrides[get_current_active_user] = _override_owner
+        status_code, payload = await _asgi_request(
+            "GET",
+            f"/api/subscriptions/{ids['subscription_id']}/episodes",
+            {"scope": "all", "subtitle_group": "100:组A"},
+        )
+        assert status_code == 200
+        assert [item["title"] for item in payload["items"]] == [
+            "[  组A  ] 第 02 话",
+            "[组A] 第 01 话",
+        ]
+        assert all(item["subtitle_group"] == "组A" for item in payload["items"])
+
+        async def _override_other():
+            return other
+
+        app.dependency_overrides[get_current_active_user] = _override_other
+        status_code, payload = await _asgi_request(
+            "GET", f"/api/subscriptions/{ids['subscription_id']}/episodes"
+        )
+        assert status_code == 404
+        assert payload["detail"] == "订阅不存在"
     finally:
         app.dependency_overrides.clear()
         app.dependency_overrides.update(previous_overrides)

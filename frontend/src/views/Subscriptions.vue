@@ -125,7 +125,14 @@
                 <button type="button" class="action" title="订阅设置：所属组、过滤规则与暂停" @click="openSettings(sub)">
                   设置
                 </button>
-                <button type="button" class="action action--danger" title="取消订阅" @click="handleUnsubscribe(sub)">
+                <button
+                  type="button"
+                  class="action action--danger"
+                  :title="deletingId === sub.id ? '正在取消订阅' : '取消订阅'"
+                  :disabled="deletingId !== null"
+                  :aria-busy="deletingId === sub.id"
+                  @click="requestUnsubscribe(sub)"
+                >
                   取消
                 </button>
               </div>
@@ -147,11 +154,12 @@
                 :group="activeGroup"
                 :mobile="false"
                 :refresh-token="workspaceRefreshToken"
+                :deleting="deletingId === activePanel.id"
+                :delete-locked="deletingId !== null"
                 @close="closePanel(activePanel.id)"
                 @edit-rules="openSettings(activePanel, true)"
+                @unsubscribe="requestUnsubscribe(activePanel)"
                 @updated="handleWorkspaceUpdated"
-                @unsubscribed="handleWorkspaceUnsubscribed"
-                @confirm-visibility="handleWorkspaceConfirmVisibility"
               />
             </section>
           </Transition>
@@ -180,11 +188,12 @@
               :group="mobilePanelGroup"
               :mobile="true"
               :refresh-token="workspaceRefreshToken"
+              :deleting="deletingId === mobilePanel.id"
+              :delete-locked="deletingId !== null"
               @close="closePanel(mobilePanel.id)"
               @edit-rules="openSettings(mobilePanel, true)"
+              @unsubscribe="requestUnsubscribe(mobilePanel)"
               @updated="handleWorkspaceUpdated"
-              @unsubscribed="handleWorkspaceUnsubscribed"
-              @confirm-visibility="handleWorkspaceConfirmVisibility"
               @vue:mounted="handleMobileWorkspaceMounted"
             />
           </div>
@@ -272,7 +281,7 @@ const rssUrl = ref('')
 
 const activePanelId = ref<number | null>(null)
 const confirmVisible = ref(false)
-const workspaceConfirmOpen = ref(false)
+const deletingId = ref<number | null>(null)
 const workspaceRefreshToken = ref(0)
 const mobileDrawerVisible = ref(false)
 const isMobile = ref(window.innerWidth < 768)
@@ -462,7 +471,6 @@ async function handleDeleteGroup(group: SubscriptionGroup) {
 }
 
 function openSettings(sub: Subscription, fromPanel = false) {
-  if (fromPanel) workspaceConfirmOpen.value = false
   pendingSettingsFocus = null
   settingsTarget.value = sub
   settingsOriginPanelId.value = fromPanel ? sub.id : null
@@ -631,17 +639,13 @@ function handleWorkspaceUpdated(updated: Subscription) {
   }
 }
 
-function handleWorkspaceConfirmVisibility(visible: boolean) {
-  workspaceConfirmOpen.value = visible
-}
-
 function handleWorkspaceUnsubscribed(sub: Subscription) {
   const index = groupSubscriptions.value.findIndex(item => item.id === sub.id)
   const nextSub = groupSubscriptions.value[index + 1] || groupSubscriptions.value[index - 1] || null
   const groupId = sub.group_id
 
   subscriptions.value = subscriptions.value.filter(item => item.id !== sub.id)
-    if (activePanelId.value === sub.id) {
+  if (activePanelId.value === sub.id) {
     activePanelId.value = null
     pendingMobileFocusId = null
     mobileDrawerVisible.value = false
@@ -658,7 +662,11 @@ function handleWorkspaceUnsubscribed(sub: Subscription) {
   })
 }
 
-async function handleUnsubscribe(sub: Subscription) {
+async function requestUnsubscribe(sub: Subscription) {
+  // 卡片“取消”与工作区内“取消订阅”共用父级 deletingId 互斥锁：
+  // 确认框或延迟 DELETE 期间两个入口都会禁用/忽略再次触发。
+  if (deletingId.value !== null) return
+  deletingId.value = sub.id
   confirmVisible.value = true
   try {
     await ElMessageBox.confirm(`确定取消订阅「${sub.bangumi.name}」？`, '取消订阅', {
@@ -667,6 +675,7 @@ async function handleUnsubscribe(sub: Subscription) {
       cancelButtonText: '保留',
     })
   } catch {
+    if (deletingId.value === sub.id) deletingId.value = null
     return
   } finally {
     confirmVisible.value = false
@@ -677,7 +686,9 @@ async function handleUnsubscribe(sub: Subscription) {
     ElMessage.success('取消订阅成功')
     handleWorkspaceUnsubscribed(sub)
   } catch {
-    // Error handled by interceptor; keep card and panel.
+    // Error handled by interceptor; keep card and workspace.
+  } finally {
+    if (deletingId.value === sub.id) deletingId.value = null
   }
 }
 
@@ -756,7 +767,6 @@ function isOverlayOpen(): boolean {
     groupDialogVisible.value ||
     rssDialogVisible.value ||
     confirmVisible.value ||
-    workspaceConfirmOpen.value ||
     (isMobile.value && mobileDrawerVisible.value)
   ) {
     return true
@@ -771,7 +781,7 @@ function handleKeydown(event: KeyboardEvent) {
   if (activePanelId.value === null) return
   if (isMobile.value) {
     if (!mobileDrawerVisible.value) return
-    if (workspaceConfirmOpen.value || settingsVisible.value || confirmVisible.value) return
+    if (settingsVisible.value || confirmVisible.value) return
     if (hasVisibleElOverlay()) return
     event.preventDefault()
     closePanel()
