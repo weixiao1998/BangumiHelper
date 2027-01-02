@@ -142,7 +142,8 @@
                 <div class="calendar-card__meta">
                   <span v-if="bangumi.is_subscribed" class="calendar-card__subscribed">已订阅</span>
                   <span v-if="grayLabel(bangumi)" class="calendar-card__gray-state">
-                    {{ grayLabel(bangumi) }}
+                    <span class="calendar-card__gray-state__full">{{ grayLabel(bangumi) }}</span>
+                    <span class="calendar-card__gray-state__compact">{{ grayCompactLabel(bangumi) }}</span>
                   </span>
                   <SeasonTags
                     v-if="bangumi.seasons && bangumi.seasons.length"
@@ -300,6 +301,11 @@ function isGrayCard(bangumi: BangumiItem): boolean {
 
 function grayLabel(bangumi: BangumiItem): string {
   return grayState(bangumi)?.label || ''
+}
+
+// <400px 等窄卡片里“已开播 · 暂无资源”会挤掉后面的季度标签与 ⋯ 触发器，缩写为同义的“暂无资源”。
+function grayCompactLabel(bangumi: BangumiItem): string {
+  return grayState(bangumi)?.kind === 'no_resources' ? '暂无资源' : grayLabel(bangumi)
 }
 
 // 以「今天」为起点重排：今天在最前，其后按星期顺序轮转（今天之后的本周日期在前），
@@ -1099,6 +1105,10 @@ onBeforeUnmount(() => {
   color: #868b93;
 }
 
+.calendar-card__gray-state__compact {
+  display: none;
+}
+
 .calendar-card__meta :deep(.season-display) {
   flex: 0 1 auto;
   min-width: 0;
@@ -1144,7 +1154,55 @@ onBeforeUnmount(() => {
 
 @media (min-width: 1280px) {
   .calendar-page .card-grid {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .calendar-card__body {
+    padding: 8px 8px 9px;
+  }
+
+  .calendar-card__meta {
+    gap: 2px;
+  }
+
+  .calendar-card__subscribed,
+  .calendar-card__gray-state {
+    padding: 1px 3px;
+  }
+
+  .calendar-card__meta :deep(.season-summary-tag) {
+    padding: 0 4px 0 6px;
+    font-size: 10.5px;
+  }
+
+  .calendar-card__meta :deep(.season-more-trigger) {
+    padding: 0 1px;
+    font-size: 10.5px;
+  }
+}
+
+@media (min-width: 1440px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1920px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 2200px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(9, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 2560px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(10, minmax(0, 1fr));
   }
 }
 
@@ -1285,6 +1343,37 @@ onBeforeUnmount(() => {
   .calendar-card__meta {
     gap: 3px;
     margin-top: 5px;
+  }
+}
+
+@media (max-width: 399px) {
+  .calendar-card__gray-state__full {
+    display: none;
+  }
+
+  .calendar-card__gray-state__compact {
+    display: inline;
+  }
+
+  .calendar-card__meta {
+    gap: 1px;
+  }
+
+  .calendar-card__subscribed,
+  .calendar-card__gray-state {
+    padding: 1px 2px;
+  }
+
+  .calendar-card__meta :deep(.season-summary-tag) {
+    padding: 0 2px 0 3px;
+  }
+
+  .calendar-card__meta :deep(.season-more-trigger) {
+    padding: 0;
+  }
+
+  .calendar-card__meta :deep(.season-display) {
+    min-width: 24px;
   }
 }
 
