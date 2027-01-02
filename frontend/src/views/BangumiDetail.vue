@@ -28,17 +28,10 @@
                 <el-tag v-if="grayLabel(bangumi)" :type="grayTagType(bangumi)">
                   {{ grayLabel(bangumi) }}
                 </el-tag>
-                <template v-if="bangumi.seasons && bangumi.seasons.length">
-                  <el-tag type="info" class="season-tag">{{ formatSeasons(displaySeasons) }}</el-tag>
-                  <button
-                    v-if="hiddenSeasonCount > 0"
-                    type="button"
-                    class="seasons-toggle"
-                    @click="seasonsExpanded = !seasonsExpanded"
-                  >
-                    {{ seasonsExpanded ? '收起' : `+${hiddenSeasonCount}` }}
-                  </button>
-                </template>
+                <SeasonTags
+                  v-if="bangumi.seasons && bangumi.seasons.length"
+                  :seasons="bangumi.seasons"
+                />
                 <el-tag v-if="activeSource !== 'none'" type="warning">{{ sourceLabel }}</el-tag>
                 <el-tag v-if="isSubscribed" type="success">已订阅 {{ bangumiSubscriptions.length }} 组</el-tag>
                 <el-tag v-if="hasPausedSubscription" type="info">部分订阅已暂停</el-tag>
@@ -180,10 +173,11 @@ import { ElMessage } from 'element-plus'
 import dayjs from 'dayjs'
 import utc from 'dayjs/plugin/utc'
 import { bangumiApi, groupApi, subscriptionApi } from '@/api'
+import SeasonTags from '@/components/SeasonTags.vue'
 import SubscriptionSettingsDialog from '@/components/SubscriptionSettingsDialog.vue'
 import type { Subscription, SubscriptionGroup } from '@/types'
 import { ruleHasConditions } from '@/utils/filter'
-import { formatSeasons, getRecentSeasons, grayState, typeBadgeLabel } from '@/utils/bangumi'
+import { grayState, typeBadgeLabel } from '@/utils/bangumi'
 
 dayjs.extend(utc)
 
@@ -226,7 +220,6 @@ const route = useRoute()
 const loading = ref(true)
 const refreshing = ref(false)
 const bangumi = ref<Bangumi | null>(null)
-const seasonsExpanded = ref(false)
 const episodes = ref<Episode[]>([])
 const groups = ref<SubscriptionGroup[]>([])
 const bangumiSubscriptions = ref<Subscription[]>([])
@@ -275,12 +268,6 @@ function formatTime(time: string | null | undefined): string {
   if (!time) return '-'
   return dayjs.utc(time).local().format('YYYY-MM-DD HH:mm')
 }
-
-const seasons = computed(() => bangumi.value?.seasons || [])
-const displaySeasons = computed(() =>
-  seasonsExpanded.value ? seasons.value : getRecentSeasons(seasons.value).visible,
-)
-const hiddenSeasonCount = computed(() => getRecentSeasons(seasons.value).hiddenCount)
 
 function grayLabel(item: Bangumi): string {
   return grayState(item)?.label || ''
@@ -367,7 +354,6 @@ async function fetchBangumi() {
       subscriptionApi.getAll({ bangumi_id: bangumiId.value }),
     ])
     bangumi.value = bangumiResponse.data
-    seasonsExpanded.value = false
     episodes.value = bangumiResponse.data.episodes || []
     groups.value = groupsResponse.data
     bangumiSubscriptions.value = subscriptionsResponse.data
@@ -511,6 +497,7 @@ onMounted(() => {
 
   @media (max-width: 768px) {
     flex-direction: column;
+    align-items: stretch;
 
     .cover-image {
       width: 100%;
