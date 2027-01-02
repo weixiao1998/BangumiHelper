@@ -7,22 +7,22 @@
     @pointerleave="handleAreaPointerLeave"
     @focusout="handleFocusOut"
   >
-    <el-tag type="info" size="small" class="season-tag season-summary-tag" :title="summaryText">
-      {{ summaryText }}
+    <el-tag type="info" size="small" class="season-tag season-summary-tag">
+      <span class="season-summary-text" :title="summaryText">{{ summaryText }}</span>
+      <button
+        v-if="hasOverflow"
+        ref="triggerRef"
+        type="button"
+        class="season-more-trigger"
+        :aria-label="`查看全部 ${allSeasons.length} 个季度`"
+        :aria-expanded="isOpen"
+        :aria-controls="isOpen ? popoverId : undefined"
+        @keydown="handleTabKeyDown"
+        @click.stop="togglePopover"
+      >
+        ⋯
+      </button>
     </el-tag>
-    <button
-      v-if="hasOverflow"
-      ref="triggerRef"
-      type="button"
-      class="season-more-trigger"
-      :aria-label="`查看全部 ${allSeasons.length} 个季度`"
-      :aria-expanded="isOpen"
-      :aria-controls="isOpen ? popoverId : undefined"
-      @keydown="handleTabKeyDown"
-      @click.stop="togglePopover"
-    >
-      ⋯
-    </button>
     <Teleport to="body">
       <div
         v-if="isOpen"
@@ -279,7 +279,6 @@ onBeforeUnmount(() => {
 .season-display {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
   min-width: 0;
   max-width: 100%;
   vertical-align: middle;
@@ -289,12 +288,30 @@ onBeforeUnmount(() => {
   --el-tag-bg-color: #f4f4f5;
   --el-tag-border-color: transparent;
   --el-tag-text-color: #909399;
+  display: inline-flex;
+  align-items: center;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
   height: auto;
+  padding: 0 5px 0 7px;
   font-size: 12px;
   line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+
+  :deep(.el-tag__content) {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+.season-summary-text {
+  min-width: 0;
+  max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -319,7 +336,7 @@ onBeforeUnmount(() => {
 
   &:focus-visible {
     outline: 2px solid var(--el-color-primary);
-    outline-offset: 2px;
+    outline-offset: -1px;
     color: #606266;
   }
 }
