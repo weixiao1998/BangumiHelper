@@ -1,116 +1,163 @@
 <template>
   <div ref="pageRef" class="page-container calendar-page" :style="pageStyle">
-    <div class="page-header">
-      <h2>番剧日历</h2>
-      <div class="actions">
+    <h1 class="sr-only">番剧日历</h1>
+
+    <div ref="toolbarRef" class="calendar-toolbar">
+      <nav
+        v-if="showQuickNav"
+        class="calendar-toolbar__nav"
+        aria-label="快速跳转到分组"
+      >
+        <div ref="quickNavScrollerRef" class="quick-nav__scroller">
+          <button
+            v-for="item in quickNavItems"
+            :key="item.key"
+            type="button"
+            class="quick-nav__item"
+            :class="{ 'is-active': activeKey === item.key }"
+            :data-key="item.key"
+            :aria-label="`${item.label} · ${item.count} 部番剧`"
+            :aria-current="activeKey === item.key ? 'true' : undefined"
+            :aria-controls="sectionId(item.key)"
+            @click="handleNavClick(item)"
+          >
+            <span class="quick-nav__label">{{ item.label }}</span>
+            <span class="quick-nav__count">· {{ item.count }}</span>
+          </button>
+        </div>
+      </nav>
+      <div v-else class="calendar-toolbar__nav calendar-toolbar__nav--empty" aria-hidden="true"></div>
+
+      <span class="calendar-toolbar__divider" aria-hidden="true"></span>
+
+      <div class="calendar-toolbar__controls">
         <el-select
+          v-if="hasMultipleDataSources"
           v-model="dataSource"
-          placeholder="选择数据源"
-          class="data-source-select"
+          size="small"
+          aria-label="数据源"
+          class="calendar-toolbar__source calendar-toolbar__source--multi"
           @change="handleDataSourceChange"
         >
-          <el-option label="蜜柑计划" value="mikan" />
+          <el-option
+            v-for="source in availableDataSources"
+            :key="source.value"
+            :label="source.label"
+            :value="source.value"
+          />
         </el-select>
-        <SeasonPicker
-          :model-value="currentSelection"
-          :disabled="refreshing"
-          @select="handleSeasonSelect"
-        />
-        <el-button
+        <span
+          v-else
+          class="calendar-toolbar__source calendar-toolbar__source--single"
+          aria-label="数据源：蜜柑"
+        >
+          {{ singleDataSourceLabel }}
+        </span>
+
+        <el-tooltip
           v-if="userStore.isAdmin"
-          type="primary"
-          :loading="refreshing"
-          :disabled="refreshing"
-          @click="refreshCalendar"
+          :content="refreshActionLabel"
+          placement="bottom"
+          :show-after="300"
         >
-          刷新列表
-        </el-button>
-      </div>
-    </div>
+          <span class="calendar-toolbar__refresh-anchor">
+            <button
+              type="button"
+              class="calendar-toolbar__refresh"
+              :class="{ 'is-refreshing': refreshing }"
+              :disabled="refreshing"
+              :aria-label="refreshActionLabel"
+              :aria-busy="refreshing ? 'true' : undefined"
+              @click="refreshCalendar"
+            >
+              <el-icon aria-hidden="true"><Refresh /></el-icon>
+            </button>
+          </span>
+        </el-tooltip>
 
-    <nav
-      v-if="showQuickNav"
-      ref="quickNavRef"
-      class="quick-nav"
-      aria-label="快速跳转到分组"
-    >
-      <div ref="quickNavScrollerRef" class="quick-nav__scroller">
-        <button
-          v-for="item in quickNavItems"
-          :key="item.key"
-          type="button"
-          class="quick-nav__item"
-          :class="{ 'is-active': activeKey === item.key }"
-          :data-key="item.key"
-          :aria-label="`${item.label} · ${item.count} 部番剧`"
-          :aria-current="activeKey === item.key ? 'true' : undefined"
-          :aria-controls="sectionId(item.key)"
-          @click="handleNavClick(item)"
-        >
-          {{ item.label }} · {{ item.count }}
-        </button>
-      </div>
-    </nav>
-
-    <el-skeleton v-if="loading" class="calendar-skeleton" :rows="10" animated />
-
-    <div v-else-if="loadError" class="calendar-state calendar-state--error" role="alert">
-      <el-result icon="error" title="加载失败" sub-title="番剧日历加载失败，请重试">
-        <template #extra>
-          <el-button type="primary" @click="fetchCalendar">重试</el-button>
-        </template>
-      </el-result>
-    </div>
-
-    <template v-else-if="displayDays.length">
-      <div
-        v-for="day in displayDays"
-        :id="sectionId(normalizeWeekdayKey(day.weekday))"
-        :key="normalizeWeekdayKey(day.weekday)"
-        :data-weekday-key="normalizeWeekdayKey(day.weekday)"
-        class="weekday-section"
-      >
-        <h3 class="weekday-title">
-          {{ weekdayLabel(day.weekday) }}
-          <el-tag v-if="isToday(day.weekday)" size="small" effect="plain">今天</el-tag>
-        </h3>
-        <div class="card-grid">
-          <el-card
-            v-for="bangumi in day.bangumi_list"
-            :key="bangumi.id"
-            :class="['bangumi-card', { 'bangumi-card--gray': isGrayCard(bangumi) }]"
-            @click="openBangumi(bangumi)"
-          >
-            <img
-              :src="coverThumb(bangumi.cover, 320)"
-              :srcset="coverSrcset(bangumi.cover)"
-              :alt="bangumi.name"
-              class="cover"
-              @error="onImgError"
-            />
-            <div class="info">
-              <div class="name" :title="bangumi.name">{{ bangumi.name }}</div>
-              <div class="meta">
-                <el-tag v-if="bangumi.is_subscribed" type="success" size="small">已订阅</el-tag>
-                <el-tag v-if="typeBadgeLabel(bangumi.update_time)" type="warning" size="small">
-                  {{ typeBadgeLabel(bangumi.update_time) }}
-                </el-tag>
-                <el-tag v-if="grayLabel(bangumi)" :type="grayTagType(bangumi)" size="small">
-                  {{ grayLabel(bangumi) }}
-                </el-tag>
-                <SeasonTags
-                  v-if="bangumi.seasons && bangumi.seasons.length"
-                  :seasons="bangumi.seasons"
-                />
-              </div>
-            </div>
-          </el-card>
+        <div class="calendar-toolbar__season">
+          <SeasonPicker
+            :model-value="currentSelection"
+            :disabled="refreshing"
+            @select="handleSeasonSelect"
+          />
         </div>
       </div>
-    </template>
+    </div>
 
-    <div v-else class="calendar-state calendar-state--empty">
-      <el-empty description="该季度暂无番剧数据" :image-size="120" />
+    <div class="calendar-content">
+      <el-skeleton v-if="loading" class="calendar-skeleton" :rows="10" animated />
+
+      <div v-else-if="loadError" class="calendar-state calendar-state--error" role="alert">
+        <el-result icon="error" title="加载失败" sub-title="番剧日历加载失败，请重试">
+          <template #extra>
+            <el-button type="primary" @click="fetchCalendar">重试</el-button>
+          </template>
+        </el-result>
+      </div>
+
+      <template v-else-if="displayDays.length">
+        <section
+          v-for="day in displayDays"
+          :id="sectionId(normalizeWeekdayKey(day.weekday))"
+          :key="normalizeWeekdayKey(day.weekday)"
+          :data-weekday-key="normalizeWeekdayKey(day.weekday)"
+          class="weekday-section"
+          :aria-labelledby="`${sectionId(normalizeWeekdayKey(day.weekday))}-title`"
+        >
+          <div class="weekday-header">
+            <h3 :id="`${sectionId(normalizeWeekdayKey(day.weekday))}-title`" class="weekday-title">
+              <span>{{ weekdayLabel(day.weekday) }}</span>
+              <span v-if="isToday(day.weekday)" class="weekday-title__today">今天</span>
+            </h3>
+            <span class="weekday-count">{{ day.bangumi_list.length }} 部</span>
+          </div>
+
+          <div class="card-grid">
+            <el-card
+              v-for="bangumi in day.bangumi_list"
+              :key="bangumi.id"
+              shadow="never"
+              :class="['bangumi-card', { 'bangumi-card--gray': isGrayCard(bangumi) }]"
+              @click="openBangumi(bangumi)"
+            >
+              <div class="calendar-card__cover">
+                <img
+                  :src="coverThumb(bangumi.cover, 320)"
+                  :srcset="coverSrcset(bangumi.cover)"
+                  :alt="bangumi.name"
+                  class="calendar-card__cover-image"
+                  loading="lazy"
+                  @error="onImgError"
+                />
+                <span
+                  v-if="typeBadgeLabel(bangumi.update_time)"
+                  class="calendar-card__type"
+                >
+                  {{ typeBadgeLabel(bangumi.update_time) }}
+                </span>
+              </div>
+              <div class="calendar-card__body">
+                <div class="calendar-card__title" :title="bangumi.name">{{ bangumi.name }}</div>
+                <div class="calendar-card__meta">
+                  <span v-if="bangumi.is_subscribed" class="calendar-card__subscribed">已订阅</span>
+                  <span v-if="grayLabel(bangumi)" class="calendar-card__gray-state">
+                    {{ grayLabel(bangumi) }}
+                  </span>
+                  <SeasonTags
+                    v-if="bangumi.seasons && bangumi.seasons.length"
+                    :seasons="bangumi.seasons"
+                  />
+                </div>
+              </div>
+            </el-card>
+          </div>
+        </section>
+      </template>
+
+      <div v-else class="calendar-state calendar-state--empty">
+        <el-empty description="该季度暂无番剧数据" :image-size="120" />
+      </div>
     </div>
   </div>
 </template>
@@ -159,6 +206,16 @@ interface QuickNavItem {
   count: number
 }
 
+interface DataSourceOption {
+  value: string
+  label: string
+}
+
+// 当前前端只登记蜜柑一个可用源；多源时工具条自动切为紧凑选择器。
+const availableDataSources: DataSourceOption[] = [
+  { value: 'mikan', label: '蜜柑' },
+]
+
 const router = useRouter()
 const route = useRoute()
 const userStore = useUserStore()
@@ -170,15 +227,18 @@ const dataSource = ref('mikan')
 const calendarData = ref<CalendarDay[]>([])
 
 const pageRef = ref<HTMLElement | null>(null)
-const quickNavRef = ref<HTMLElement | null>(null)
+const toolbarRef = ref<HTMLElement | null>(null)
 const quickNavScrollerRef = ref<HTMLElement | null>(null)
-const navHeight = ref(0)
+const toolbarHeight = ref(0)
 const activeKey = ref('')
 
 const initialSelection = resolveCalendarSelection(route.query.year, route.query.season)
 const year = ref(initialSelection.year)
 const season = ref<AnimeSeason>(initialSelection.season)
 const currentSelection = computed<SeasonSelection>(() => ({ year: year.value, season: season.value }))
+const hasMultipleDataSources = computed(() => availableDataSources.length > 1)
+const singleDataSourceLabel = computed(() => availableDataSources[0]?.label || '蜜柑')
+const refreshActionLabel = computed(() => (refreshing.value ? '正在刷新当前季度' : '刷新当前季度'))
 
 // 与后端 current_anime_season 一致：统一按北京时间 Asia/Shanghai 计算星期，
 // 避免浏览器所在时区或 UTC 月初 8 小时错位。
@@ -242,10 +302,6 @@ function grayLabel(bangumi: BangumiItem): string {
   return grayState(bangumi)?.label || ''
 }
 
-function grayTagType(bangumi: BangumiItem): 'warning' | 'info' {
-  return grayState(bangumi)?.kind === 'unaired' ? 'warning' : 'info'
-}
-
 // 以「今天」为起点重排：今天在最前，其后按星期顺序轮转（今天之后的本周日期在前），
 // 非星期分组固定放在最后，避免周日总是排在第一屏。
 function sortFromToday(days: CalendarDay[]): CalendarDay[] {
@@ -293,7 +349,7 @@ const showQuickNav = computed(
 )
 
 const pageStyle = computed(() => ({
-  '--quick-nav-height': `${navHeight.value || 56}px`,
+  '--calendar-toolbar-height': `${toolbarHeight.value || 56}px`,
 }))
 
 let calendarRequestId = 0
@@ -374,7 +430,7 @@ function computeActiveKeyFromScroll() {
   }
 
   const containerRect = container.getBoundingClientRect()
-  const navOffset = (quickNavRef.value?.offsetHeight ?? navHeight.value) + 18
+  const navOffset = (toolbarRef.value?.offsetHeight ?? toolbarHeight.value) + 18
   const threshold = containerRect.top + navOffset
   let nextKey = firstKey
   for (const section of sections) {
@@ -402,14 +458,17 @@ function handleScroll() {
   })
 }
 
-function measureNavHeight() {
-  const height = quickNavRef.value?.offsetHeight ?? 0
-  if (navHeight.value !== height) navHeight.value = height
+function measureToolbarHeight() {
+  const height = toolbarRef.value?.offsetHeight ?? 0
+  if (toolbarHeight.value !== height) toolbarHeight.value = height
 }
 
 function handleResize() {
-  measureNavHeight()
-  void nextTick(() => computeActiveKeyFromScroll())
+  measureToolbarHeight()
+  void nextTick(() => {
+    computeActiveKeyFromScroll()
+    centerActiveChip(activeKey.value)
+  })
 }
 
 function teardownQuickNav() {
@@ -432,7 +491,7 @@ function bindQuickNav() {
     container.addEventListener('scroll', handleScroll, { passive: true })
   }
   window.addEventListener('resize', handleResize, { passive: true })
-  measureNavHeight()
+  measureToolbarHeight()
   computeActiveKeyFromScroll()
 }
 
@@ -455,6 +514,7 @@ async function resetAfterCalendarLoaded(
 
   if (quickNavItems.value.length === 0) return
   bindQuickNav()
+  void nextTick(() => centerActiveChip(activeKey.value))
 }
 
 function handleNavClick(item: QuickNavItem) {
@@ -465,10 +525,11 @@ function handleNavClick(item: QuickNavItem) {
 
   // 先乐观高亮；点击当前项也要滚回目标顶部，因此不提前返回。
   setActiveKey(item.key)
+  if (activeKey.value === item.key) centerActiveChip(item.key)
 
   const containerRect = container.getBoundingClientRect()
   const sectionRect = section.getBoundingClientRect()
-  const navOffset = (quickNavRef.value?.offsetHeight ?? navHeight.value) + 16
+  const navOffset = (toolbarRef.value?.offsetHeight ?? toolbarHeight.value) + 16
   const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
   const targetTop = Math.max(
     0,
@@ -629,74 +690,185 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped lang="scss">
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px 16px;
-  margin-bottom: 20px;
-
-  h2 {
-    margin: 0;
-  }
-
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 12px;
-    min-width: 0;
-  }
-
-  .data-source-select {
-    width: 150px;
-  }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
-.quick-nav {
+.calendar-page {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+}
+
+.calendar-toolbar {
   position: sticky;
   top: 0;
   z-index: 20;
-  margin: 0 0 16px;
-  padding: 8px 0;
-  background: #f5f7fa;
-  border-bottom: 1px solid var(--el-border-color-lighter);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 56px;
+  min-height: 56px;
+  padding: 0 16px;
+  border-bottom: 1px solid rgba(218, 222, 230, 0.82);
+  background: rgba(255, 255, 255, 0.96);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
+.calendar-toolbar__nav {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+  min-height: 38px;
+}
+
+.calendar-toolbar__nav--empty {
+  min-height: 38px;
 }
 
 .quick-nav__scroller {
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
   min-width: 0;
   overflow-x: auto;
+  overflow-y: hidden;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  padding-bottom: 2px;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 .quick-nav__item {
-  flex: 0 0 auto;
   display: inline-flex;
-  align-items: center;
+  flex: 0 0 auto;
+  align-items: baseline;
   justify-content: center;
-  min-height: 36px;
-  padding: 0 12px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 999px;
-  background: #fff;
+  gap: 4px;
+  height: 38px;
+  padding: 0 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px;
+  background: transparent;
   color: var(--el-text-color-regular, #606266);
   font: inherit;
   font-size: 13px;
-  line-height: 1.2;
+  font-weight: 500;
+  line-height: 36px;
   white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
-  transition: color 0.2s, border-color 0.2s, background-color 0.2s;
+  transition: color 0.18s, background-color 0.18s, border-color 0.18s;
 
   &:hover {
-    border-color: var(--el-color-primary-light-5);
+    background: #f4f6f8;
+    color: var(--el-text-color-primary, #303133);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: -2px;
+  }
+
+  &.is-active {
+    border-bottom-color: var(--el-color-primary);
+    background: var(--el-color-primary-light-9, #ecf5ff);
     color: var(--el-color-primary);
+    font-weight: 600;
+  }
+}
+
+.quick-nav__count {
+  color: #a8abb2;
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-nav__item.is-active .quick-nav__count {
+  color: inherit;
+  opacity: 0.68;
+}
+
+.calendar-toolbar__divider {
+  flex: 0 0 1px;
+  width: 1px;
+  height: 20px;
+  background: var(--el-border-color-lighter, #ebeef5);
+}
+
+.calendar-toolbar__controls {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.calendar-toolbar__source--single {
+  flex: 0 0 auto;
+  color: #a8abb2;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.calendar-toolbar__source--multi {
+  flex: 0 0 104px;
+  width: 104px;
+}
+
+.calendar-toolbar__refresh-anchor {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.calendar-toolbar__refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--el-text-color-regular, #606266);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: color 0.18s, background-color 0.18s;
+
+  .el-icon {
+    font-size: 18px;
+  }
+
+  &:hover:not(:disabled) {
+    background: #f2f4f7;
+    color: var(--el-color-primary);
+  }
+
+  &:active:not(:disabled) {
+    background: #e9edf2;
   }
 
   &:focus-visible {
@@ -704,50 +876,431 @@ onBeforeUnmount(() => {
     outline-offset: 2px;
   }
 
-  &.is-active {
-    background: var(--el-color-primary);
-    border-color: var(--el-color-primary);
-    color: #fff;
-    font-weight: 600;
+  &:disabled {
+    color: #a8abb2;
+    cursor: wait;
+    opacity: 0.8;
   }
+
+  &.is-refreshing .el-icon {
+    animation: calendar-refresh-spin 0.9s linear infinite;
+  }
+}
+
+@keyframes calendar-refresh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.calendar-toolbar__season {
+  display: flex;
+  flex: 0 0 168px;
+  width: 168px;
+  min-width: 168px;
+}
+
+.calendar-toolbar__season :deep(.season-picker) {
+  width: 100%;
+  min-width: 0;
+}
+
+.calendar-toolbar__season :deep(.season-picker__trigger) {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px 0 12px;
+}
+
+.calendar-content {
+  min-width: 0;
+  padding: 20px 16px 32px;
 }
 
 .calendar-skeleton {
-  padding-top: 4px;
-}
-
-.weekday-section {
-  scroll-margin-top: calc(var(--quick-nav-height, 56px) + 16px);
+  padding: 0;
 }
 
 .calendar-state {
-  padding: 24px 0;
+  padding: 36px 0;
 }
 
-@media (max-width: 640px) {
-  .page-header {
-    flex-direction: column;
-    align-items: stretch;
+.calendar-page .weekday-section {
+  min-width: 0;
+  margin: 0 0 30px;
+  scroll-margin-top: calc(var(--calendar-toolbar-height, 56px) + 16px);
 
-    .actions {
-      width: 100%;
-    }
+  &:last-child {
+    margin-bottom: 0;
+  }
+}
 
-    .data-source-select {
-      flex: 1 1 120px;
-      width: auto;
-      min-width: 0;
+.calendar-page .weekday-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  margin-bottom: 10px;
+}
+
+.calendar-page .weekday-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: #303133;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+}
+
+.weekday-title__today {
+  color: #a8abb2;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1;
+}
+
+.weekday-count {
+  margin-left: auto;
+  color: #909399;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.calendar-page .card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.calendar-page :deep(.bangumi-card) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid #e9ebef;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
+  cursor: pointer;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.calendar-page :deep(.bangumi-card:hover) {
+  transform: translateY(-2px);
+  border-color: #dfe3e8;
+  box-shadow: 0 8px 20px rgba(16, 24, 40, 0.08);
+}
+
+.calendar-page :deep(.bangumi-card .el-card__body) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0;
+}
+
+.calendar-page :deep(.bangumi-card--gray) {
+  filter: grayscale(1);
+  opacity: 0.68;
+}
+
+.calendar-page :deep(.bangumi-card--gray:hover) {
+  opacity: 0.82;
+}
+
+.calendar-card__cover {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  background: #eef0f3;
+}
+
+.calendar-card__cover-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.calendar-card__type {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(28, 32, 38, 0.64);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(4px);
+}
+
+.calendar-card__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: 9px 10px 10px;
+}
+
+.calendar-card__title {
+  display: -webkit-box;
+  height: calc(1.42em * 2);
+  overflow: hidden;
+  color: #303133;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.42;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.calendar-card__meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 20px;
+  margin-top: 6px;
+  overflow: hidden;
+}
+
+.calendar-card__subscribed,
+.calendar-card__gray-state {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.calendar-card__subscribed {
+  background: #edf6f0;
+  color: #4b7d5d;
+}
+
+.calendar-card__gray-state {
+  background: #f2f3f5;
+  color: #868b93;
+}
+
+.calendar-card__meta :deep(.season-display) {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.calendar-card__meta :deep(.season-summary-tag) {
+  --el-tag-bg-color: #f3f4f6;
+  --el-tag-border-color: transparent;
+  --el-tag-text-color: #868b93;
+  height: 20px;
+  padding: 0 4px 0 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.calendar-card__meta :deep(.season-summary-text) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.calendar-card__meta :deep(.season-more-trigger) {
+  padding: 0 1px;
+  font-size: 11px;
+}
+
+@media (min-width: 768px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1280px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1023px) {
+  .calendar-toolbar__source--single {
+    display: none;
+  }
+
+  .calendar-toolbar__season {
+    flex-basis: 150px;
+    width: 150px;
+    min-width: 150px;
+  }
+}
+
+@media (min-width: 768px) and (pointer: coarse) {
+  .quick-nav__item {
+    height: 44px;
+    min-height: 44px;
+    line-height: 42px;
+  }
+
+  .calendar-toolbar__refresh {
+    width: 44px;
+    height: 44px;
+  }
+
+  .calendar-toolbar__season :deep(.season-picker__trigger) {
+    height: 44px;
+  }
+}
+
+@media (max-width: 767px) {
+  .calendar-toolbar {
+    flex-wrap: wrap;
+    align-content: center;
+    gap: 4px 0;
+    height: auto;
+    min-height: 104px;
+    padding: 8px 12px 3px;
+  }
+
+  .calendar-toolbar__controls {
+    order: 1;
+    flex: 0 0 100%;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .calendar-toolbar__nav,
+  .calendar-toolbar__nav--empty {
+    order: 2;
+    flex: 1 0 100%;
+    width: 100%;
+    min-height: 44px;
+    height: 44px;
+  }
+
+  .calendar-toolbar__divider,
+  .calendar-toolbar__source--single {
+    display: none;
+  }
+
+  .calendar-toolbar__source--multi {
+    order: 0;
+    flex: 0 0 96px;
+    width: 96px;
+  }
+
+  .calendar-toolbar__season {
+    order: 1;
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+
+  .calendar-toolbar__season :deep(.season-picker__trigger) {
+    height: 44px;
+    padding: 0 12px;
+    font-size: 15px;
+  }
+
+  .calendar-toolbar__refresh-anchor {
+    order: 2;
+  }
+
+  .calendar-toolbar__refresh {
+    width: 44px;
+    height: 44px;
+
+    .el-icon {
+      font-size: 20px;
     }
   }
 
-  .quick-nav {
-    padding: 8px 0;
+  .quick-nav__scroller {
+    gap: 6px;
   }
 
   .quick-nav__item {
+    height: 44px;
     min-height: 44px;
-    padding: 0 16px;
-    font-size: 14px;
+    padding: 0 12px;
+    font-size: 13px;
+    line-height: 42px;
+  }
+
+  .calendar-content {
+    padding: 16px 12px 24px;
+  }
+
+  .calendar-state {
+    padding: 28px 0;
+  }
+
+  .calendar-page .weekday-section {
+    margin-bottom: 22px;
+  }
+
+  .calendar-page .weekday-header {
+    height: 36px;
+    margin-bottom: 8px;
+  }
+
+  .calendar-page .weekday-title {
+    font-size: 16px;
+  }
+
+  .calendar-card__body {
+    padding: 8px 8px 9px;
+  }
+
+  .calendar-card__title {
+    font-size: 12.5px;
+  }
+
+  .calendar-card__meta {
+    gap: 3px;
+    margin-top: 5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .calendar-toolbar__refresh.is-refreshing .el-icon {
+    animation: none;
+  }
+
+  .quick-nav__item,
+  .calendar-toolbar__refresh,
+  .calendar-page :deep(.bangumi-card) {
+    transition-duration: 0.01ms;
+  }
+
+  .calendar-page :deep(.bangumi-card:hover) {
+    transform: none;
   }
 }
 </style>
