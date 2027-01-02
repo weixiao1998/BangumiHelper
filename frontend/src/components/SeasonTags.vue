@@ -45,13 +45,26 @@
           :aria-label="`全部季度列表 · ${allSeasons.length}`"
           @keydown="handleTabKeyDown"
         >
-          <span
-            v-for="season in allSeasons"
-            :key="season"
-            class="season-popover__item"
+          <div
+            v-for="group in seasonGroups"
+            :key="group.year"
+            class="season-popover__year-group"
+            role="group"
+            :aria-label="`${group.year} 年`"
           >
-            {{ season }}
-          </span>
+            <span class="season-popover__year">{{ group.year }}</span>
+            <div class="season-popover__seasons" role="list">
+              <span
+                v-for="season in group.seasons"
+                :key="season.label"
+                class="season-popover__item"
+                role="listitem"
+                :aria-label="season.ariaLabel"
+              >
+                {{ season.shortLabel }}
+              </span>
+            </div>
+          </div>
         </div>
       </div>
     </Teleport>
@@ -61,10 +74,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch, type CSSProperties } from 'vue'
 import { formatSeasonsInOrder, getSeasonDisplayState } from '@/utils/bangumi'
+import { ANIME_SEASON_LABELS, isAnimeSeason, type AnimeSeason } from '@/utils/season'
 
 const props = defineProps<{
   seasons: string[]
 }>()
+
+interface SeasonPopoverItem {
+  label: string
+  shortLabel: AnimeSeason
+  ariaLabel: string
+}
+
+interface SeasonPopoverYearGroup {
+  year: string
+  seasons: SeasonPopoverItem[]
+}
 
 const CLOSE_DELAY_MS = 150
 const VIEWPORT_MARGIN = 12
@@ -87,6 +112,31 @@ const allSeasons = computed(() => seasonState.value.all)
 const recentSeasons = computed(() => seasonState.value.visible)
 const hasOverflow = computed(() => seasonState.value.hasOverflow)
 const summaryText = computed(() => formatSeasonsInOrder(recentSeasons.value))
+const seasonGroups = computed<SeasonPopoverYearGroup[]>(() => {
+  const groups: SeasonPopoverYearGroup[] = []
+  const groupsByYear = new Map<string, SeasonPopoverYearGroup>()
+
+  for (const label of allSeasons.value) {
+    const match = label.match(/^(\d{4})\s+(\S+)$/)
+    if (!match) continue
+    const [, year, rawSeason] = match
+    if (!isAnimeSeason(rawSeason)) continue
+
+    let group = groupsByYear.get(year)
+    if (!group) {
+      group = { year, seasons: [] }
+      groupsByYear.set(year, group)
+      groups.push(group)
+    }
+    group.seasons.push({
+      label,
+      shortLabel: rawSeason,
+      ariaLabel: `${year} 年 ${ANIME_SEASON_LABELS[rawSeason]}`,
+    })
+  }
+
+  return groups.sort((a, b) => Number(b.year) - Number(a.year))
+})
 const popoverStyle = computed<CSSProperties>(() => ({
   top: `${popoverPosition.value.top}px`,
   left: `${popoverPosition.value.left}px`,
@@ -376,11 +426,8 @@ onBeforeUnmount(() => {
 }
 
 .season-popover__list {
-  display: flex;
+  display: block;
   flex: 1 1 auto;
-  flex-wrap: wrap;
-  align-content: flex-start;
-  gap: 6px;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -393,15 +440,45 @@ onBeforeUnmount(() => {
   }
 }
 
+.season-popover__year-group {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: start;
+  padding: 6px 0;
+}
+
+.season-popover__year-group:not(:last-child) {
+  border-bottom: 1px solid var(--el-border-color-extra-light, #f2f3f5);
+}
+
+.season-popover__year {
+  padding-top: 1px;
+  color: #909399;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.season-popover__seasons {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
 .season-popover__item {
   max-width: 100%;
-  padding: 2px 8px;
+  padding: 1px 7px;
+  border: 1px solid #f0f1f3;
   border-radius: 4px;
-  background: #f4f4f5;
+  background: #f8f8f9;
   color: #606266;
   font-size: 12px;
   line-height: 1.4;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 </style>
