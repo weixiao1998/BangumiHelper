@@ -18,6 +18,7 @@
       :aria-label="`查看全部 ${allSeasons.length} 个季度`"
       :aria-expanded="isOpen"
       :aria-controls="isOpen ? popoverId : undefined"
+      @keydown="handleTabKeyDown"
       @click.stop="togglePopover"
     >
       ⋯
@@ -37,7 +38,13 @@
         @click.stop
       >
         <div class="season-popover__title">全部季度 · {{ allSeasons.length }}</div>
-        <div class="season-popover__list">
+        <div
+          ref="listRef"
+          class="season-popover__list"
+          tabindex="0"
+          :aria-label="`全部季度列表 · ${allSeasons.length}`"
+          @keydown="handleTabKeyDown"
+        >
           <span
             v-for="season in allSeasons"
             :key="season"
@@ -66,6 +73,7 @@ const POPOVER_GAP = 6
 const popoverId = `season-popover-${useId()}`
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
+const listRef = ref<HTMLElement | null>(null)
 const popoverRef = ref<HTMLElement | null>(null)
 
 const isOpen = ref(false)
@@ -124,12 +132,18 @@ function positionPopover() {
   popoverReady.value = true
 }
 
-function openPopover() {
+function openPopover(focusList = false) {
   clearCloseTimer()
   if (!hasOverflow.value || isOpen.value) return
   popoverReady.value = false
   isOpen.value = true
-  void nextTick(positionPopover)
+  void nextTick(() => {
+    positionPopover()
+    if (!focusList) return
+    void nextTick(() => {
+      if (isOpen.value) listRef.value?.focus({ preventScroll: true })
+    })
+  })
 }
 
 function closePopover() {
@@ -139,13 +153,20 @@ function closePopover() {
   popoverReady.value = false
 }
 
-function togglePopover() {
+function togglePopover(event: MouseEvent) {
   clearCloseTimer()
   if (isOpen.value) {
     closePopover()
   } else {
-    openPopover()
+    openPopover(event.detail === 0)
   }
+}
+
+function handleTabKeyDown(event: KeyboardEvent) {
+  if (event.key !== 'Tab') return
+  window.setTimeout(() => {
+    if (isOpen.value) closePopover()
+  }, 0)
 }
 
 function handleAreaPointerEnter(event: PointerEvent) {
@@ -200,8 +221,10 @@ function handleDocumentKeyDown(event: KeyboardEvent) {
   if (restoreFocus) triggerRef.value?.focus()
 }
 
-function handleViewportChange() {
-  if (isOpen.value) positionPopover()
+function handleViewportChange(event?: Event) {
+  if (!isOpen.value) return
+  if (event?.target instanceof Node && popoverRef.value?.contains(event.target)) return
+  positionPopover()
 }
 
 function handleWindowBlur() {
@@ -237,6 +260,13 @@ watch(isOpen, (open) => {
 
 watch(hasOverflow, (overflow) => {
   if (!overflow) closePopover()
+})
+
+watch(allSeasons, () => {
+  if (!isOpen.value) return
+  void nextTick(() => {
+    if (isOpen.value) positionPopover()
+  })
 })
 
 onBeforeUnmount(() => {
@@ -338,6 +368,12 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-right: 2px;
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: -2px;
+    border-radius: 4px;
+  }
 }
 
 .season-popover__item {
