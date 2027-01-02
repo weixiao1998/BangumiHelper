@@ -7,8 +7,8 @@
     @pointerleave="handleAreaPointerLeave"
     @focusout="handleFocusOut"
   >
-    <el-tag type="info" size="small" class="season-tag season-summary-tag" :title="summaryText">
-      <span class="season-summary-text">{{ summaryText }}</span>
+    <el-tag type="info" size="small" class="season-tag season-summary-tag">
+      <span class="season-summary-text" :title="summaryText">{{ summaryText }}</span>
       <button
         v-if="hasOverflow"
         ref="triggerRef"
