@@ -34,44 +34,112 @@
 
       <section v-if="selectedGroup" class="group-content">
         <div class="group-header">
-          <div class="group-title-wrap">
-            <div class="group-title-line">
-              <h3 :id="groupTitleId(selectedGroup.id)" tabindex="-1">{{ selectedGroup.name }}</h3>
-              <el-tag v-if="selectedGroup.status === 0" type="info" size="small">已暂停</el-tag>
+          <div class="group-heading">
+            <div class="group-identity">
+              <div class="group-title-line">
+                <h3
+                  :id="groupTitleId(selectedGroup.id)"
+                  class="group-name"
+                  tabindex="-1"
+                  :title="selectedGroup.name"
+                >
+                  {{ selectedGroup.name }}
+                </h3>
+                <span class="group-count">{{ groupSubscriptions.length }} 部订阅</span>
+              </div>
+              <p
+                v-if="selectedGroup.description"
+                class="group-description"
+                :title="selectedGroup.description"
+              >
+                {{ selectedGroup.description }}
+              </p>
+              <p class="group-rule-summary">
+                <span class="group-rule-label">默认规则：</span>
+                <span class="group-rule-text" :title="groupRuleSummary">{{ groupRuleSummary }}</span>
+              </p>
             </div>
-            <p v-if="selectedGroup.description" class="group-description">{{ selectedGroup.description }}</p>
+            <div class="group-actions">
+              <el-tooltip content="组 RSS" placement="bottom" :trigger-keys="[]">
+                <button
+                  :id="groupRssButtonId(selectedGroup.id)"
+                  type="button"
+                  class="group-action group-action--rss"
+                  aria-label="组 RSS"
+                  @click="showGroupRss(selectedGroup)"
+                >
+                  <svg
+                    class="group-action__icon group-action__icon--feed"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="5" cy="19" r="1.8" fill="currentColor" stroke="none" />
+                    <path d="M4 12a8 8 0 0 1 8 8" />
+                    <path d="M4 4a16 16 0 0 1 16 16" />
+                  </svg>
+                  <span class="group-action__label">RSS</span>
+                </button>
+              </el-tooltip>
+              <el-tooltip content="组设置" placement="bottom" :trigger-keys="[]">
+                <button
+                  :id="groupSettingsButtonId(selectedGroup.id)"
+                  type="button"
+                  class="group-action group-action--settings"
+                  aria-label="组设置"
+                  @click="openEditGroup(selectedGroup)"
+                >
+                  <el-icon class="group-action__icon" aria-hidden="true"><Setting /></el-icon>
+                  <span class="group-action__label group-action__label--settings">组设置</span>
+                </button>
+              </el-tooltip>
+            </div>
           </div>
-          <div class="group-actions">
-            <el-switch
-              :model-value="selectedGroup.status === 1"
-              active-text="启用"
-              inactive-text="暂停"
-              @change="toggleGroupStatus"
-            />
-            <el-button size="small" @click="openEditGroup(selectedGroup)">组设置</el-button>
-            <el-button size="small" @click="showGroupRss(selectedGroup)">组 RSS</el-button>
-            <el-button
-              size="small"
-              type="danger"
-              plain
-              :disabled="groups.length <= 1"
-              :title="groups.length <= 1 ? '至少保留一个订阅组' : '删除订阅组'"
-              @click="handleDeleteGroup(selectedGroup)"
+          <div class="group-status-line">
+            <button
+              ref="groupSwitchRef"
+              type="button"
+              role="switch"
+              class="group-switch"
+              :class="{
+                'is-on': selectedGroup.status === 1,
+                'is-busy': pendingGroupId === selectedGroup.id,
+              }"
+              :aria-checked="selectedGroup.status === 1"
+              aria-label="分组启用"
+              :disabled="pendingGroupId === selectedGroup.id"
+              :aria-busy="pendingGroupId === selectedGroup.id"
+              @click="toggleGroupStatus"
             >
-              删除
-            </el-button>
+              <span class="group-switch__track" aria-hidden="true">
+                <span class="group-switch__thumb"></span>
+              </span>
+              <span class="group-switch__label">分组启用</span>
+              <el-icon
+                v-if="pendingGroupId === selectedGroup.id"
+                class="group-switch__spinner is-loading"
+                aria-hidden="true"
+              >
+                <Loading />
+              </el-icon>
+            </button>
+            <span
+              v-if="selectedGroup.status === 0"
+              class="group-paused-note"
+              role="status"
+              title="组 RSS 返回 404；用户级「全部订阅」RSS 也会跳过本组。组内订阅配置与规则会保留。"
+            >
+              <el-icon aria-hidden="true"><WarningFilled /></el-icon>
+              <span>已暂停 · 组 RSS 暂不可用</span>
+            </span>
+            <span v-if="errorByGroup[selectedGroup.id]" class="group-status-error" role="alert">
+              {{ errorByGroup[selectedGroup.id] }}
+            </span>
           </div>
         </div>
-
-        <el-alert
-          v-if="selectedGroup.status === 0"
-          type="warning"
-          :closable="false"
-          show-icon
-          title="该订阅组已暂停"
-          description="组 RSS 返回 404；用户级「全部订阅」RSS 也会跳过本组。组内订阅配置与规则会保留。"
-          class="paused-alert"
-        />
 
         <el-empty v-if="groupSubscriptions.length === 0" class="group-empty" description="该组暂无订阅">
           <el-button type="primary" @click="router.push('/')">去番剧日历订阅</el-button>
@@ -88,54 +156,68 @@
             class="subscription-card"
             :class="{ 'subscription-card--active': activePanelId === sub.id }"
             :id="subscriptionCardId(sub.id)"
-            tabindex="-1"
             shadow="hover"
-            @click="router.push(`/bangumi/${sub.bangumi.id}`)"
           >
-            <div class="cover-wrap">
-              <el-image :src="coverThumb(sub.bangumi.cover, 640)" fit="cover" class="cover">
-                <template #error>
-                  <img :src="'/placeholder.png'" alt="" class="cover" />
-                </template>
-              </el-image>
-              <span v-if="filterBadge(sub)" class="status-badge" :title="filterBadgeTitle(sub)">
-                {{ filterBadge(sub) }}
-              </span>
-              <span v-if="pausedBadge(sub)" class="status-badge status-badge--paused" :title="pausedBadgeTitle(sub)">
-                {{ pausedBadge(sub) }}
-              </span>
+            <div
+              :id="manageTriggerId(sub.id)"
+              class="card-main"
+              role="button"
+              tabindex="0"
+              :aria-expanded="activePanelId === sub.id"
+              :aria-controls="activePanelId === sub.id ? managePanelId(sub.id) : undefined"
+              :aria-label="cardMainAriaLabel(sub)"
+              @click="togglePanel(sub)"
+              @keydown="handleCardKeydown($event, sub)"
+            >
+              <div class="cover-wrap">
+                <el-image :src="coverThumb(sub.bangumi.cover, 640)" fit="cover" class="cover">
+                  <template #error>
+                    <img :src="'/placeholder.png'" alt="" class="cover" />
+                  </template>
+                </el-image>
+                <span v-if="filterBadge(sub)" class="status-badge" :title="filterBadgeTitle(sub)">
+                  {{ filterBadge(sub) }}
+                </span>
+                <span v-if="pausedBadge(sub)" class="status-badge status-badge--paused" :title="pausedBadgeTitle(sub)">
+                  {{ pausedBadge(sub) }}
+                </span>
+              </div>
+              <div class="info">
+                <h4 class="name" :title="sub.bangumi.name">{{ sub.bangumi.name }}</h4>
+              </div>
             </div>
-            <div class="info">
-              <h4 class="name" :title="sub.bangumi.name">{{ sub.bangumi.name }}</h4>
-              <div class="actions" @click.stop>
+            <div class="actions" @click.stop>
+              <el-tooltip content="查看番剧详情" placement="top" :trigger-keys="[]">
                 <button
-                  :id="manageTriggerId(sub.id)"
                   type="button"
-                  class="action action--manage"
-                  :aria-expanded="activePanelId === sub.id"
-                  :aria-controls="activePanelId === sub.id ? managePanelId(sub.id) : undefined"
-                  :title="activePanelId === sub.id ? '收起订阅详情' : '展开订阅详情'"
-                  @click="togglePanel(sub)"
+                  class="action action--detail"
+                  aria-label="查看番剧详情"
+                  @click.stop="openDetail(sub)"
                 >
-                  <span>{{ activePanelId === sub.id ? '收起' : '展开详情' }}</span>
-                  <el-icon class="manage-chevron" :class="{ 'is-open': activePanelId === sub.id }" aria-hidden="true">
-                    <ArrowDown />
+                  <span>查看详情</span>
+                  <el-icon class="detail-icon" aria-hidden="true">
+                    <TopRight />
                   </el-icon>
                 </button>
-                <button type="button" class="action" title="订阅设置：所属组、过滤规则与暂停" @click="openSettings(sub)">
-                  设置
-                </button>
-                <button
-                  type="button"
-                  class="action action--danger"
-                  :title="deletingId === sub.id ? '正在取消订阅' : '取消订阅'"
-                  :disabled="deletingId !== null"
-                  :aria-busy="deletingId === sub.id"
-                  @click="requestUnsubscribe(sub)"
-                >
-                  取消
-                </button>
-              </div>
+              </el-tooltip>
+              <button
+                type="button"
+                class="action"
+                title="订阅设置：所属组、过滤规则与暂停"
+                @click.stop="openSettings(sub)"
+              >
+                设置
+              </button>
+              <button
+                type="button"
+                class="action action--danger"
+                :title="deletingId === sub.id ? '正在取消订阅' : '取消订阅'"
+                :disabled="deletingId !== null"
+                :aria-busy="deletingId === sub.id"
+                @click.stop="requestUnsubscribe(sub)"
+              >
+                取消
+              </button>
             </div>
           </el-card>
 
@@ -201,7 +283,12 @@
       </Transition>
     </Teleport>
 
-    <el-dialog v-model="rssDialogVisible" :title="`组 RSS · ${rssGroup?.name || ''}`" width="520px">
+    <el-dialog
+      v-model="rssDialogVisible"
+      :title="`组 RSS · ${rssGroup?.name || ''}`"
+      width="min(520px, calc(100vw - 24px))"
+      @closed="handleRssDialogClosed"
+    >
       <p>将以下链接添加到 RSS 阅读器或下载工具中：</p>
       <el-input v-model="rssUrl" type="textarea" :rows="3" readonly style="margin-bottom: 12px" />
       <el-alert
@@ -209,8 +296,8 @@
         type="warning"
         :closable="false"
         show-icon
-        title="该组当前已暂停"
-        description="暂停期间该 feed 返回 404；启用组后链接会自动恢复。"
+        title="该组已暂停，组 RSS 暂不可用"
+        description="暂停期间该 feed 返回 404；启用组后本提示消失，链接恢复可用。"
         style="margin-bottom: 12px"
       />
       <p class="hint">
@@ -227,7 +314,11 @@
     <SubscriptionGroupDialog
       v-model="groupDialogVisible"
       :group="editingGroup"
+      :can-delete="groups.length > 1"
+      :subscription-count="editingGroup ? subscriptionsByGroup.get(editingGroup.id)?.length || 0 : 0"
       @saved="handleGroupSaved"
+      @deleted="handleGroupDeleted"
+      @closed="handleGroupDialogClosed"
     />
 
     <SubscriptionSettingsDialog
@@ -258,7 +349,7 @@ import SubscriptionSettingsDialog from '@/components/SubscriptionSettingsDialog.
 import SubscriptionWorkspace from '@/components/SubscriptionWorkspace.vue'
 import type { Subscription, SubscriptionGroup } from '@/types'
 import { coverThumb } from '@/utils/cover'
-import { parseSubtitleGroups, ruleHasConditions } from '@/utils/filter'
+import { parseCommaList, parseSubtitleGroups, ruleHasConditions } from '@/utils/filter'
 
 const router = useRouter()
 const route = useRoute()
@@ -284,10 +375,17 @@ const confirmVisible = ref(false)
 const deletingId = ref<number | null>(null)
 const workspaceRefreshToken = ref(0)
 const mobileDrawerVisible = ref(false)
+const groupSwitchRef = ref<HTMLButtonElement | null>(null)
+const pendingGroupIds = ref<number[]>([])
+const errorByGroup = ref<Record<number, string>>({})
 const isMobile = ref(window.innerWidth < 768)
 let pendingMobileFocusId: number | null = null
 let mobileCloseTimer: number | null = null
 let pendingSettingsFocus: { index: number; groupId: number } | null = null
+let groupDialogOpener: HTMLElement | null = null
+let rssDialogOpener: HTMLElement | null = null
+let pendingGroupDeleteFocus = false
+let pendingGroupDeleteTask: Promise<void> | null = null
 
 function gridColumnsForWidth(width: number): number {
   if (width < 768) return 2
@@ -303,6 +401,12 @@ const selectedGroup = computed(
   () => groups.value.find(group => group.id === selectedGroupId.value) || null,
 )
 
+// 按组记录切换中状态：切换到别的组时不会显示上一个组的 spinner。
+const pendingGroupId = computed<number | null>(() => {
+  const groupId = selectedGroup.value?.id
+  return groupId !== undefined && pendingGroupIds.value.includes(groupId) ? groupId : null
+})
+
 const subscriptionsByGroup = computed(() => {
   const map = new Map<number, Subscription[]>()
   for (const sub of subscriptions.value) {
@@ -315,6 +419,31 @@ const subscriptionsByGroup = computed(() => {
 const groupSubscriptions = computed(() =>
   selectedGroup.value ? subscriptionsByGroup.value.get(selectedGroup.value.id) || [] : [],
 )
+
+const groupRuleSummary = computed(() => {
+  const group = selectedGroup.value
+  if (!group || !ruleHasConditions(group)) return '不过滤'
+  const parts: string[] = []
+  const include = parseCommaList(group.include_keywords)
+  const exclude = parseCommaList(group.exclude_keywords)
+  const subtitleGroups = parseCommaList(group.subtitle_groups)
+  const languages = parseCommaList(group.language)
+  if (include.length) parts.push(`包含 ${include.join('、')}`)
+  if (exclude.length) parts.push(`排除 ${exclude.join('、')}`)
+  if (subtitleGroups.length) parts.push(`字幕组 ${subtitleGroups.join('、')}`)
+  if (languages.length) parts.push(`语言 ${languages.join('、')}`)
+  if (group.min_episode !== null && group.min_episode !== undefined) {
+    if (group.max_episode !== null && group.max_episode !== undefined) {
+      parts.push(`集数 ${group.min_episode}–${group.max_episode}`)
+    } else {
+      parts.push(`集数 ≥ ${group.min_episode}`)
+    }
+  } else if (group.max_episode !== null && group.max_episode !== undefined) {
+    parts.push(`集数 ≤ ${group.max_episode}`)
+  }
+  if (group.regex_pattern) parts.push(`正则 ${group.regex_pattern}`)
+  return parts.join(' · ')
+})
 
 const activePanel = computed(() =>
   activePanelId.value === null
@@ -357,6 +486,14 @@ function groupTitleId(groupId: number): string {
   return `subscription-group-title-${groupId}`
 }
 
+function groupRssButtonId(groupId: number): string {
+  return `subscription-group-rss-${groupId}`
+}
+
+function groupSettingsButtonId(groupId: number): string {
+  return `subscription-group-settings-${groupId}`
+}
+
 function selectGroup(groupId: number) {
   if (selectedGroupId.value !== groupId) activePanelId.value = null
   selectedGroupId.value = groupId
@@ -370,7 +507,14 @@ async function fetchData(options: { silent?: boolean } = {}) {
       groupApi.getAll(),
       subscriptionApi.getAll(),
     ])
+    const pendingStatuses = pendingGroupIds.value
+      .map(id => [id, groups.value.find(group => group.id === id)?.status] as const)
+      .filter((entry): entry is readonly [number, number] => entry[1] !== undefined)
     groups.value = groupsResponse.data
+    for (const [groupId, status] of pendingStatuses) {
+      const target = groups.value.find(group => group.id === groupId)
+      if (target) target.status = status
+    }
     subscriptions.value = subscriptionsResponse.data
 
     const queryGroupId = Number(route.query.group)
@@ -407,12 +551,21 @@ watch(
   },
 )
 
+function currentOpener(): HTMLElement | null {
+  const active = document.activeElement
+  return active instanceof HTMLElement && active !== document.body ? active : null
+}
+
 function openCreateGroup() {
+  groupDialogOpener = currentOpener()
+  pendingGroupDeleteFocus = false
   editingGroup.value = null
   groupDialogVisible.value = true
 }
 
 function openEditGroup(group: SubscriptionGroup) {
+  groupDialogOpener = currentOpener() || document.getElementById(groupSettingsButtonId(group.id))
+  pendingGroupDeleteFocus = false
   editingGroup.value = group
   groupDialogVisible.value = true
 }
@@ -427,47 +580,102 @@ async function handleGroupSaved(group?: SubscriptionGroup) {
 
 async function toggleGroupStatus() {
   const group = selectedGroup.value
-  if (!group) return
+  if (!group || pendingGroupIds.value.includes(group.id)) return
+  const requestGroupId = group.id
+  const restoreSwitchFocus = document.activeElement === groupSwitchRef.value
+  const previousStatus = group.status
+  const nextStatus = previousStatus === 1 ? 0 : 1
+  pendingGroupIds.value = [...pendingGroupIds.value, requestGroupId]
+  setGroupStatusError(requestGroupId, '')
+  group.status = nextStatus
   try {
-    await groupApi.update(group.id, { status: group.status === 1 ? 0 : 1 })
-    ElMessage.success(group.status === 1 ? '订阅组已暂停' : '订阅组已启用')
+    const response = await groupApi.update(requestGroupId, { status: nextStatus })
+    if (response.data && typeof response.data === 'object') {
+      const target = groups.value.find(item => item.id === requestGroupId)
+      if (target) Object.assign(target, response.data)
+    }
+    ElMessage.success(nextStatus === 1 ? '订阅组已启用' : '订阅组已暂停')
     await fetchData({ silent: true })
   } catch {
-    // Error handled by interceptor
+    // 失败回滚到切换前状态，并保留可读的行内提示（同时拦截器会给出错误提示）。
+    const target = groups.value.find(item => item.id === requestGroupId)
+    if (target) target.status = previousStatus
+    else group.status = previousStatus
+    setGroupStatusError(requestGroupId, '分组状态更新失败，已恢复原状态')
+  } finally {
+    pendingGroupIds.value = pendingGroupIds.value.filter(id => id !== requestGroupId)
+    if (restoreSwitchFocus && selectedGroupId.value === requestGroupId) {
+      await nextTick()
+      if (document.activeElement === document.body || document.activeElement === null) {
+        groupSwitchRef.value?.focus({ preventScroll: true })
+      }
+    }
   }
 }
 
-async function handleDeleteGroup(group: SubscriptionGroup) {
-  if (groups.value.length <= 1) {
-    ElMessage.warning('至少保留一个订阅组')
-    return
-  }
-  const count = subscriptionsByGroup.value.get(group.id)?.length || 0
-  const message = count
-    ? `订阅组「${group.name}」还有 ${count} 个订阅，删除后将一并取消这些订阅，且不可恢复。`
-    : `确定删除订阅组「${group.name}」？`
+function setGroupStatusError(groupId: number, message: string) {
+  const next = { ...errorByGroup.value }
+  if (message) next[groupId] = message
+  else delete next[groupId]
+  errorByGroup.value = next
+}
 
-  confirmVisible.value = true
-  try {
-    await ElMessageBox.confirm(message, '删除订阅组', {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return
-  } finally {
-    confirmVisible.value = false
+function handleGroupDeleted(group: SubscriptionGroup) {
+  pendingGroupDeleteFocus = true
+  const wasSelected = selectedGroupId.value === group.id
+  if (wasSelected) {
+    selectedGroupId.value = null
+    activePanelId.value = null
+    mobileDrawerVisible.value = false
   }
-
-  try {
-    await groupApi.delete(group.id, count > 0)
-    ElMessage.success(count ? `订阅组已删除，同时取消 ${count} 个订阅` : '订阅组已删除')
-    if (selectedGroupId.value === group.id) selectedGroupId.value = null
+  pendingGroupDeleteTask = (async () => {
     await fetchData()
-  } catch {
-    // Error handled by interceptor
+    if (!wasSelected) return
+    const next = groups.value[0]
+    if (next) {
+      selectedGroupId.value = next.id
+      router.replace({ query: { ...route.query, group: String(next.id) } })
+    }
+  })()
+}
+
+function focusSelectedGroupTitle() {
+  const group = selectedGroup.value
+  if (group) {
+    const title = document.getElementById(groupTitleId(group.id))
+    title?.focus({ preventScroll: true })
+    title?.scrollIntoView({ block: 'nearest' })
+    return
   }
+  document.querySelector<HTMLElement>('.group-item')?.focus({ preventScroll: true })
+}
+
+function handleGroupDialogClosed() {
+  if (pendingGroupDeleteFocus) {
+    const task = pendingGroupDeleteTask
+    pendingGroupDeleteTask = null
+    pendingGroupDeleteFocus = false
+    groupDialogOpener = null
+    void (async () => {
+      if (task) await task
+      await nextTick()
+      focusSelectedGroupTitle()
+    })()
+    return
+  }
+  const opener = groupDialogOpener
+  groupDialogOpener = null
+  void nextTick(() => {
+    const fallback = selectedGroupId.value !== null
+      ? document.getElementById(groupSettingsButtonId(selectedGroupId.value))
+      : null
+    const target = opener && opener.isConnected ? opener : fallback
+    if (target && !(target as HTMLButtonElement).disabled) {
+      target.focus({ preventScroll: true })
+      return
+    }
+    focusSelectedGroupTitle()
+  })
 }
 
 function openSettings(sub: Subscription, fromPanel = false) {
@@ -509,8 +717,9 @@ function handleSettingsClosed() {
       const list = groupSubscriptions.value
       if (list.length > 0) {
         const next = list[Math.min(Math.max(index, 0), list.length - 1)]
+        const trigger = document.getElementById(manageTriggerId(next.id))
         const card = document.getElementById(subscriptionCardId(next.id))
-        card?.focus({ preventScroll: true })
+        trigger?.focus({ preventScroll: true })
         card?.scrollIntoView({ block: 'nearest' })
         return
       }
@@ -533,6 +742,17 @@ async function focusManageTrigger(subscriptionId: number) {
   await nextTick()
   const trigger = document.getElementById(manageTriggerId(subscriptionId))
   trigger?.focus({ preventScroll: true })
+}
+
+function handleCardKeydown(event: KeyboardEvent, sub: Subscription) {
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  event.preventDefault()
+  if (event.repeat) return
+  togglePanel(sub)
+}
+
+function openDetail(sub: Subscription) {
+  void router.push(`/bangumi/${sub.bangumi.id}`)
 }
 
 function togglePanel(sub: Subscription) {
@@ -580,7 +800,7 @@ function restoreMobileFocus() {
     if (trigger) {
       trigger.focus({ preventScroll: true })
     } else {
-      document.getElementById(subscriptionCardId(focusId))?.focus({ preventScroll: true })
+      focusSelectedGroupTitle()
     }
   })
 }
@@ -653,8 +873,9 @@ function handleWorkspaceUnsubscribed(sub: Subscription) {
 
   void nextTick(() => {
     if (nextSub) {
+      const trigger = document.getElementById(manageTriggerId(nextSub.id))
       const card = document.getElementById(subscriptionCardId(nextSub.id))
-      card?.focus({ preventScroll: true })
+      trigger?.focus({ preventScroll: true })
       card?.scrollIntoView({ block: 'nearest' })
       return
     }
@@ -717,7 +938,15 @@ function pausedBadgeTitle(sub: Subscription): string {
   return '所属订阅组已暂停，RSS 不会输出该订阅'
 }
 
+function cardMainAriaLabel(sub: Subscription): string {
+  const badges = [filterBadge(sub), pausedBadge(sub)].filter(Boolean)
+  const badgeSummary = badges.length ? `，${badges.join('，')}` : ''
+  const action = activePanelId.value === sub.id ? '收起' : '展开'
+  return `${sub.bangumi.name}${badgeSummary}：${action}订阅工作区`
+}
+
 async function showGroupRss(group: SubscriptionGroup) {
+  rssDialogOpener = currentOpener() || document.getElementById(groupRssButtonId(group.id))
   rssGroup.value = group
   let token = group.rss_token
   if (!token) {
@@ -726,12 +955,28 @@ async function showGroupRss(group: SubscriptionGroup) {
       token = response.data.rss_token
       group.rss_token = token
     } catch {
+      rssDialogOpener = null
       return
     }
   }
-  if (!token) return
+  if (!token) {
+    rssDialogOpener = null
+    return
+  }
   rssUrl.value = buildGroupRssUrl(group.id, token)
   rssDialogVisible.value = true
+}
+
+function handleRssDialogClosed() {
+  const opener = rssDialogOpener
+  rssDialogOpener = null
+  const fallbackId = selectedGroupId.value !== null ? groupRssButtonId(selectedGroupId.value) : ''
+  void nextTick(() => {
+    const target = opener && opener.isConnected
+      ? opener
+      : document.getElementById(fallbackId)
+    target?.focus({ preventScroll: true })
+  })
 }
 
 function buildGroupRssUrl(groupId: number, token: string): string {
@@ -823,6 +1068,10 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped lang="scss">
+.page-container {
+  padding-bottom: 32px;
+}
+
 .page-header {
   display: flex;
   justify-content: space-between;
@@ -911,35 +1160,253 @@ onBeforeUnmount(() => {
 
 .group-header {
   display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-bottom-color: var(--el-border-color);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+}
+
+.group-heading {
+  display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
+  gap: 12px 16px;
+  min-width: 0;
+}
+
+.group-identity {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 .group-title-line {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
 
-  h3 {
-    margin: 0;
+.group-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--el-text-color-primary);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary-light-5);
+    outline-offset: 2px;
+    border-radius: 4px;
   }
 }
 
-.group-description {
-  max-width: 620px;
-  margin: 6px 0 0;
-  color: #909399;
-  font-size: 13px;
+.group-count {
+  flex: 0 0 auto;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
   line-height: 1.5;
+  white-space: nowrap;
+}
+
+.group-description {
+  margin: 0;
+  overflow: hidden;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-rule-summary {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  margin: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.group-rule-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.group-rule-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .group-actions {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 8px;
+}
+
+.group-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--el-text-color-regular);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.16s, border-color 0.16s, color 0.16s;
+
+  &:hover {
+    border-color: var(--el-color-primary-light-5);
+    background: var(--el-color-primary-light-9);
+    color: var(--el-color-primary-dark-2);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary-light-5);
+    outline-offset: 2px;
+  }
+}
+
+.group-action--rss {
+  border-color: var(--el-color-primary-light-7);
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary-dark-2);
+  font-weight: 600;
+
+  &:hover {
+    border-color: var(--el-color-primary-light-5);
+    background: var(--el-color-primary-light-8);
+    color: var(--el-color-primary);
+  }
+}
+
+.group-action__icon {
+  flex: 0 0 auto;
+  font-size: 15px;
+}
+
+.group-action__icon--feed {
+  width: 15px;
+  height: 15px;
+}
+
+.group-status-line {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.group-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--el-text-color-regular);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary-light-5);
+    outline-offset: 2px;
+  }
+
+  &:disabled {
+    cursor: progress;
+    opacity: 0.7;
+  }
+}
+
+.group-switch__track {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  width: 34px;
+  height: 18px;
+  padding: 2px;
+  border-radius: 999px;
+  background: #c0c4cc;
+  transition: background 0.18s ease;
+}
+
+.group-switch__thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 0.18s ease;
+}
+
+.group-switch.is-on .group-switch__track {
+  background: var(--el-color-primary);
+}
+
+.group-switch.is-on .group-switch__thumb {
+  transform: translateX(16px);
+}
+
+.group-switch__label {
+  white-space: nowrap;
+}
+
+.group-switch__spinner {
+  font-size: 12px;
+  color: var(--el-color-primary);
+}
+
+.group-paused-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+
+  .el-icon {
+    flex: 0 0 auto;
+    color: var(--el-color-warning);
+    font-size: 13px;
+  }
+}
+
+.group-status-error {
+  color: var(--el-color-danger);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .subscription-grid,
@@ -954,10 +1421,6 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.paused-alert {
-  margin: 16px 0;
-}
-
 .hint {
   margin: 0;
   color: #909399;
@@ -969,7 +1432,6 @@ onBeforeUnmount(() => {
   min-width: 0;
   margin-bottom: 0;
   border-radius: 10px;
-  cursor: pointer;
   transition: transform 0.2s, box-shadow 0.2s;
 
   :deep(.el-card__body) {
@@ -978,6 +1440,28 @@ onBeforeUnmount(() => {
 
   &:hover {
     transform: translateY(-4px);
+  }
+
+  .card-main {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+
+    &:focus-visible {
+      outline: 2px solid var(--el-color-primary-light-5);
+      outline-offset: 2px;
+    }
+
+    &:hover .name {
+      color: var(--el-color-primary);
+    }
   }
 
   .cover-wrap {
@@ -1035,6 +1519,7 @@ onBeforeUnmount(() => {
     font-weight: 600;
     line-height: 1.3;
     word-break: break-word;
+    transition: color 0.16s ease;
   }
 
   .actions {
@@ -1079,8 +1564,13 @@ onBeforeUnmount(() => {
       opacity: 0.65;
     }
 
-    &--manage {
-      color: var(--el-color-primary);
+    &--detail {
+      display: inline-flex;
+      flex: 0 0 auto;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      color: var(--el-color-primary-dark-2);
       font-weight: 600;
     }
 
@@ -1094,36 +1584,24 @@ onBeforeUnmount(() => {
 .subscription-card {
   transition: transform 0.2s, box-shadow 0.2s, border-color 0.18s;
 
-  &:focus-visible {
-    outline: 2px solid var(--el-color-primary-light-5);
-    outline-offset: 2px;
-  }
-
   &.subscription-card--active {
-    border-color: var(--el-color-primary-light-5);
-    box-shadow: 0 0 0 1px var(--el-color-primary-light-7), 0 2px 8px rgba(64, 158, 255, 0.08);
+    border-color: var(--el-color-primary);
+    box-shadow: 0 0 0 1px var(--el-color-primary-light-5), 0 4px 14px rgba(64, 158, 255, 0.12);
+
+    .card-main .name {
+      color: var(--el-color-primary-dark-2);
+    }
   }
 
-  .action--manage {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 3px;
-  }
-
-  .manage-chevron {
+  .detail-icon {
     font-size: 11px;
-    transition: transform 0.2s ease;
-  }
-
-  .manage-chevron.is-open {
-    transform: rotate(180deg);
   }
 }
 
 .inline-panel {
   grid-column: 1 / -1;
   min-width: 0;
+  margin-bottom: 30px;
   border: 1px solid var(--el-color-primary-light-6);
   border-radius: 12px;
   background: #fff;
@@ -1144,6 +1622,11 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 767px) {
+  .page-container {
+    padding-bottom: 24px;
+    padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  }
+
   .subscriptions-layout {
     flex-direction: column;
   }
@@ -1159,8 +1642,38 @@ onBeforeUnmount(() => {
     min-width: 150px;
   }
 
+  .group-content {
+    width: 100%;
+  }
+
   .group-header {
-    flex-direction: column;
+    padding: 12px 14px;
+  }
+
+  .group-name {
+    font-size: 18px;
+  }
+
+  .group-description {
+    display: none;
+  }
+
+  .group-action {
+    height: 44px;
+    padding: 0 12px;
+  }
+
+  .group-action--settings {
+    width: 44px;
+    padding: 0;
+  }
+
+  .group-action__label--settings {
+    display: none;
+  }
+
+  .group-switch {
+    min-height: 44px;
   }
 
   .actions {
@@ -1173,14 +1686,20 @@ onBeforeUnmount(() => {
     font-size: 12px;
   }
 
-  .subscription-card .action--manage {
+  .subscription-card .action--detail {
     flex: 1 0 100%;
+  }
+
+  .inline-panel {
+    margin-bottom: 24px;
   }
 }
 
 .mobile-workspace-overlay {
   position: fixed;
   inset: 0;
+  height: 100%;
+  height: 100dvh;
   z-index: 2000;
   display: flex;
   background: #fff;
@@ -1233,9 +1752,13 @@ onBeforeUnmount(() => {
   .mobile-workspace-enter-active .mobile-workspace-drawer,
   .mobile-workspace-leave-active .mobile-workspace-drawer,
   .subscription-card,
+  .subscription-card .card-main,
+  .subscription-card .card-main .name,
   .subscription-card .cover,
   .subscription-card .action,
-  .subscription-card .manage-chevron {
+  .group-action,
+  .group-switch__track,
+  .group-switch__thumb {
     transition: none !important;
   }
 
