@@ -63,7 +63,6 @@
               @click="choose(group.year, option.value)"
             >
               <span class="season-picker__option-label">{{ option.value }}</span>
-              <span v-if="isCurrent(group.year, option.value)" class="season-picker__badge">当前</span>
             </button>
           </div>
         </div>
@@ -603,22 +602,6 @@ onBeforeUnmount(() => {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.season-picker__badge {
-  flex: 0 0 auto;
-  padding: 0 3px;
-  border-radius: 999px;
-  background: var(--el-fill-color, #f0f2f5);
-  color: var(--el-text-color-secondary, #909399);
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1.4;
-}
-
-.season-picker__option.is-selected .season-picker__badge {
-  background: rgba(255, 255, 255, 0.24);
-  color: #fff;
 }
 
 @media (max-width: 640px) {

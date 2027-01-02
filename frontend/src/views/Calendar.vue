@@ -121,7 +121,7 @@
               :class="['bangumi-card', { 'bangumi-card--gray': isGrayCard(bangumi) }]"
               @click="openBangumi(bangumi)"
             >
-              <div class="calendar-card__cover">
+              <div class="calendar-card__cover" :title="grayStatusTitle(bangumi) || undefined">
                 <img
                   :src="coverThumb(bangumi.cover, 320)"
                   :srcset="coverSrcset(bangumi.cover)"
@@ -136,14 +136,26 @@
                 >
                   {{ typeBadgeLabel(bangumi.update_time) }}
                 </span>
+                <span
+                  v-if="updateTimeShort(bangumi)"
+                  class="calendar-card__updated"
+                  :title="updateTimeTitle(bangumi)"
+                  :aria-label="updateTimeTitle(bangumi)"
+                >
+                  {{ updateTimeShort(bangumi) }}
+                </span>
               </div>
               <div class="calendar-card__body">
                 <div class="calendar-card__title" :title="bangumi.name">{{ bangumi.name }}</div>
                 <div class="calendar-card__meta">
                   <span v-if="bangumi.is_subscribed" class="calendar-card__subscribed">已订阅</span>
-                  <span v-if="grayLabel(bangumi)" class="calendar-card__gray-state">
-                    <span class="calendar-card__gray-state__full">{{ grayLabel(bangumi) }}</span>
-                    <span class="calendar-card__gray-state__compact">{{ grayCompactLabel(bangumi) }}</span>
+                  <span
+                    v-if="hasNoResources(bangumi)"
+                    class="calendar-card__gray-state"
+                    :title="grayStatusTitle(bangumi)"
+                    :aria-label="grayStatusTitle(bangumi)"
+                  >
+                    暂无资源
                   </span>
                   <SeasonTags
                     v-if="bangumi.seasons && bangumi.seasons.length"
@@ -173,6 +185,7 @@ import SeasonTags from '@/components/SeasonTags.vue'
 import { useUserStore } from '@/stores/user'
 import { coverSrcset, coverThumb } from '@/utils/cover'
 import { grayState, typeBadgeLabel } from '@/utils/bangumi'
+import { formatBeijingTime } from '@/utils/time'
 import {
   buildCalendarYearOptions,
   calendarQueryForSelection,
@@ -299,13 +312,31 @@ function isGrayCard(bangumi: BangumiItem): boolean {
   return grayState(bangumi) !== null
 }
 
-function grayLabel(bangumi: BangumiItem): string {
+function grayStatusTitle(bangumi: BangumiItem): string {
   return grayState(bangumi)?.label || ''
 }
 
-// <400px 等窄卡片里“已开播 · 暂无资源”会挤掉后面的季度标签与 ⋯ 触发器，缩写为同义的“暂无资源”。
-function grayCompactLabel(bangumi: BangumiItem): string {
-  return grayState(bangumi)?.kind === 'no_resources' ? '暂无资源' : grayLabel(bangumi)
+// 未开播仅用封面置灰表达（不显示可见标签）；已开播暂无资源统一显示精简文案“暂无资源”，
+// 完整含义保留在 title/aria-label 与封面 title 中，避免挤压两行标题与季度摘要。
+function hasNoResources(bangumi: BangumiItem): boolean {
+  return grayState(bangumi)?.kind === 'no_resources'
+}
+
+// 使用卡片现有 source_updated_at（UTC），按北京时间显示，不二次偏移；无值不显示占位。
+function updateTimeFull(bangumi: BangumiItem): string {
+  if (!bangumi.source_updated_at) return ''
+  const formatted = formatBeijingTime(bangumi.source_updated_at)
+  return formatted && formatted !== '-' ? formatted : ''
+}
+
+function updateTimeShort(bangumi: BangumiItem): string {
+  const full = updateTimeFull(bangumi)
+  return full ? `更新 ${full.slice(5)}` : ''
+}
+
+function updateTimeTitle(bangumi: BangumiItem): string {
+  const full = updateTimeFull(bangumi)
+  return full ? `最近更新（北京时间）：${full}` : ''
 }
 
 // 以「今天」为起点重排：今天在最前，其后按星期顺序轮转（今天之后的本周日期在前），
@@ -709,6 +740,8 @@ onBeforeUnmount(() => {
 }
 
 .calendar-page {
+  --calendar-gutter: 16px;
+  --calendar-content-max: 1680px;
   width: 100%;
   max-width: 100%;
   min-width: 0;
@@ -727,7 +760,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   height: 56px;
   min-height: 56px;
-  padding: 0 16px;
+  padding: 0 max(var(--calendar-gutter), calc((100% - var(--calendar-content-max)) / 2));
   border-bottom: 1px solid rgba(218, 222, 230, 0.82);
   background: rgba(255, 255, 255, 0.96);
   -webkit-backdrop-filter: blur(10px);
@@ -920,7 +953,7 @@ onBeforeUnmount(() => {
 
 .calendar-content {
   min-width: 0;
-  padding: 20px 16px 32px;
+  padding: 20px max(var(--calendar-gutter), calc((100% - var(--calendar-content-max)) / 2)) 32px;
 }
 
 .calendar-skeleton {
@@ -1053,6 +1086,27 @@ onBeforeUnmount(() => {
   backdrop-filter: blur(4px);
 }
 
+.calendar-card__updated {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.12);
+  color: #5f6670;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+  backdrop-filter: blur(6px);
+}
+
 .calendar-card__body {
   display: flex;
   flex: 1;
@@ -1105,10 +1159,6 @@ onBeforeUnmount(() => {
   color: #868b93;
 }
 
-.calendar-card__gray-state__compact {
-  display: none;
-}
-
 .calendar-card__meta :deep(.season-display) {
   flex: 0 1 auto;
   min-width: 0;
@@ -1140,6 +1190,10 @@ onBeforeUnmount(() => {
 }
 
 @media (min-width: 768px) {
+  .calendar-page {
+    --calendar-gutter: 24px;
+  }
+
   .calendar-page .card-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 16px;
@@ -1147,6 +1201,10 @@ onBeforeUnmount(() => {
 }
 
 @media (min-width: 1024px) {
+  .calendar-page {
+    --calendar-gutter: 32px;
+  }
+
   .calendar-page .card-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
@@ -1188,24 +1246,6 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (min-width: 1920px) {
-  .calendar-page .card-grid {
-    grid-template-columns: repeat(8, minmax(0, 1fr));
-  }
-}
-
-@media (min-width: 2200px) {
-  .calendar-page .card-grid {
-    grid-template-columns: repeat(9, minmax(0, 1fr));
-  }
-}
-
-@media (min-width: 2560px) {
-  .calendar-page .card-grid {
-    grid-template-columns: repeat(10, minmax(0, 1fr));
-  }
-}
-
 @media (min-width: 768px) and (max-width: 1023px) {
   .calendar-toolbar__source--single {
     display: none;
@@ -1242,7 +1282,7 @@ onBeforeUnmount(() => {
     gap: 4px 0;
     height: auto;
     min-height: 104px;
-    padding: 8px 12px 3px;
+    padding: 8px max(var(--calendar-gutter), calc((100% - var(--calendar-content-max)) / 2)) 3px;
   }
 
   .calendar-toolbar__controls {
@@ -1312,7 +1352,8 @@ onBeforeUnmount(() => {
   }
 
   .calendar-content {
-    padding: 16px 12px 24px;
+    padding-top: 16px;
+    padding-bottom: 24px;
   }
 
   .calendar-state {
@@ -1347,14 +1388,6 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 399px) {
-  .calendar-card__gray-state__full {
-    display: none;
-  }
-
-  .calendar-card__gray-state__compact {
-    display: inline;
-  }
-
   .calendar-card__meta {
     gap: 1px;
   }
