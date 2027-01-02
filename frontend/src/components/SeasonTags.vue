@@ -17,7 +17,7 @@
       class="season-more-trigger"
       :aria-label="`查看全部 ${allSeasons.length} 个季度`"
       :aria-expanded="isOpen"
-      :aria-controls="popoverId"
+      :aria-controls="isOpen ? popoverId : undefined"
       @click.stop="togglePopover"
     >
       ⋯
@@ -158,11 +158,13 @@ function handleAreaPointerLeave(event: PointerEvent) {
   scheduleClose()
 }
 
-function handlePopoverPointerEnter() {
+function handlePopoverPointerEnter(event: PointerEvent) {
+  if (event.pointerType !== 'mouse') return
   clearCloseTimer()
 }
 
-function handlePopoverPointerLeave() {
+function handlePopoverPointerLeave(event: PointerEvent) {
+  if (event.pointerType !== 'mouse') return
   scheduleClose()
 }
 

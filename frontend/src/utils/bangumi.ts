@@ -127,7 +127,7 @@ export function formatSeasons(seasons: string[]): string {
     .join(' / ')
 }
 
-/** 按传入顺序格式化季度（用于已按最新在前的列表），同一年内连续季度合并为 "2026 冬·秋"。 */
+/** 按传入顺序格式化季度（用于已按最新在前的列表），同一年内相邻季度合并为 "2026 秋·夏"。 */
 export function formatSeasonsInOrder(seasons: string[]): string {
   const groups: { year: number; quarters: string[] }[] = []
   for (const entry of parseSeasons(seasons)) {
