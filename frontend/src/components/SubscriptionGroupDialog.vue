@@ -3,6 +3,8 @@
     v-model="visible"
     :title="dialogTitle"
     width="min(560px, calc(100vw - 24px))"
+    :show-close="!deleteConfirmOpen && !saving && !deleting"
+    :before-close="handleBeforeClose"
     :close-on-press-escape="!deleteConfirmOpen && !saving && !deleting"
     :close-on-click-modal="!deleteConfirmOpen && !saving && !deleting"
     @closed="emit('closed')"
@@ -117,6 +119,11 @@ watch(
     deleteConfirmOpen.value = false
   },
 )
+
+function handleBeforeClose(done: () => void) {
+  if (saving.value || deleting.value || deleteConfirmOpen.value) return
+  done()
+}
 
 async function handleSave() {
   if (saving.value || deleting.value) return

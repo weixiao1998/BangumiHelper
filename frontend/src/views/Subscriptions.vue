@@ -106,12 +106,12 @@
               class="group-switch"
               :class="{
                 'is-on': selectedGroup.status === 1,
-                'is-busy': groupStatusPending,
+                'is-busy': pendingGroupId === selectedGroup.id,
               }"
               :aria-checked="selectedGroup.status === 1"
               aria-label="分组启用"
-              :disabled="groupStatusPending"
-              :aria-busy="groupStatusPending"
+              :disabled="pendingGroupId === selectedGroup.id"
+              :aria-busy="pendingGroupId === selectedGroup.id"
               @click="toggleGroupStatus"
             >
               <span class="group-switch__track" aria-hidden="true">
@@ -119,7 +119,7 @@
               </span>
               <span class="group-switch__label">分组启用</span>
               <el-icon
-                v-if="groupStatusPending"
+                v-if="pendingGroupId === selectedGroup.id"
                 class="group-switch__spinner is-loading"
                 aria-hidden="true"
               >
@@ -135,8 +135,8 @@
               <el-icon aria-hidden="true"><WarningFilled /></el-icon>
               <span>已暂停 · 组 RSS 暂不可用</span>
             </span>
-            <span v-if="groupStatusError" class="group-status-error" role="alert">
-              {{ groupStatusError }}
+            <span v-if="errorByGroup[selectedGroup.id]" class="group-status-error" role="alert">
+              {{ errorByGroup[selectedGroup.id] }}
             </span>
           </div>
         </div>
@@ -165,7 +165,7 @@
               tabindex="0"
               :aria-expanded="activePanelId === sub.id"
               :aria-controls="activePanelId === sub.id ? managePanelId(sub.id) : undefined"
-              :aria-label="`${sub.bangumi.name}：${activePanelId === sub.id ? '收起' : '展开'}订阅工作区`"
+              :aria-label="cardMainAriaLabel(sub)"
               @click="togglePanel(sub)"
               @keydown="handleCardKeydown($event, sub)"
             >
@@ -376,8 +376,8 @@ const deletingId = ref<number | null>(null)
 const workspaceRefreshToken = ref(0)
 const mobileDrawerVisible = ref(false)
 const groupSwitchRef = ref<HTMLButtonElement | null>(null)
-const groupStatusPending = ref(false)
-const groupStatusError = ref('')
+const pendingGroupIds = ref<number[]>([])
+const errorByGroup = ref<Record<number, string>>({})
 const isMobile = ref(window.innerWidth < 768)
 let pendingMobileFocusId: number | null = null
 let mobileCloseTimer: number | null = null
@@ -400,6 +400,12 @@ const gridColumns = ref(gridColumnsForWidth(window.innerWidth))
 const selectedGroup = computed(
   () => groups.value.find(group => group.id === selectedGroupId.value) || null,
 )
+
+// 按组记录切换中状态：切换到别的组时不会显示上一个组的 spinner。
+const pendingGroupId = computed<number | null>(() => {
+  const groupId = selectedGroup.value?.id
+  return groupId !== undefined && pendingGroupIds.value.includes(groupId) ? groupId : null
+})
 
 const subscriptionsByGroup = computed(() => {
   const map = new Map<number, Subscription[]>()
@@ -491,7 +497,6 @@ function groupSettingsButtonId(groupId: number): string {
 function selectGroup(groupId: number) {
   if (selectedGroupId.value !== groupId) activePanelId.value = null
   selectedGroupId.value = groupId
-  groupStatusError.value = ''
   router.replace({ query: { ...route.query, group: String(groupId) } })
 }
 
@@ -502,7 +507,14 @@ async function fetchData(options: { silent?: boolean } = {}) {
       groupApi.getAll(),
       subscriptionApi.getAll(),
     ])
+    const pendingStatuses = pendingGroupIds.value
+      .map(id => [id, groups.value.find(group => group.id === id)?.status] as const)
+      .filter((entry): entry is readonly [number, number] => entry[1] !== undefined)
     groups.value = groupsResponse.data
+    for (const [groupId, status] of pendingStatuses) {
+      const target = groups.value.find(group => group.id === groupId)
+      if (target) target.status = status
+    }
     subscriptions.value = subscriptionsResponse.data
 
     const queryGroupId = Number(route.query.group)
@@ -568,33 +580,44 @@ async function handleGroupSaved(group?: SubscriptionGroup) {
 
 async function toggleGroupStatus() {
   const group = selectedGroup.value
-  if (!group || groupStatusPending.value) return
+  if (!group || pendingGroupIds.value.includes(group.id)) return
+  const requestGroupId = group.id
   const restoreSwitchFocus = document.activeElement === groupSwitchRef.value
   const previousStatus = group.status
   const nextStatus = previousStatus === 1 ? 0 : 1
-  groupStatusPending.value = true
-  groupStatusError.value = ''
+  pendingGroupIds.value = [...pendingGroupIds.value, requestGroupId]
+  setGroupStatusError(requestGroupId, '')
   group.status = nextStatus
   try {
-    const response = await groupApi.update(group.id, { status: nextStatus })
+    const response = await groupApi.update(requestGroupId, { status: nextStatus })
     if (response.data && typeof response.data === 'object') {
-      Object.assign(group, response.data)
+      const target = groups.value.find(item => item.id === requestGroupId)
+      if (target) Object.assign(target, response.data)
     }
     ElMessage.success(nextStatus === 1 ? '订阅组已启用' : '订阅组已暂停')
     await fetchData({ silent: true })
   } catch {
     // 失败回滚到切换前状态，并保留可读的行内提示（同时拦截器会给出错误提示）。
-    group.status = previousStatus
-    groupStatusError.value = '分组状态更新失败，已恢复原状态'
+    const target = groups.value.find(item => item.id === requestGroupId)
+    if (target) target.status = previousStatus
+    else group.status = previousStatus
+    setGroupStatusError(requestGroupId, '分组状态更新失败，已恢复原状态')
   } finally {
-    groupStatusPending.value = false
-    if (restoreSwitchFocus) {
+    pendingGroupIds.value = pendingGroupIds.value.filter(id => id !== requestGroupId)
+    if (restoreSwitchFocus && selectedGroupId.value === requestGroupId) {
       await nextTick()
       if (document.activeElement === document.body || document.activeElement === null) {
         groupSwitchRef.value?.focus({ preventScroll: true })
       }
     }
   }
+}
+
+function setGroupStatusError(groupId: number, message: string) {
+  const next = { ...errorByGroup.value }
+  if (message) next[groupId] = message
+  else delete next[groupId]
+  errorByGroup.value = next
 }
 
 function handleGroupDeleted(group: SubscriptionGroup) {
@@ -642,13 +665,16 @@ function handleGroupDialogClosed() {
   }
   const opener = groupDialogOpener
   groupDialogOpener = null
-  if (!opener) return
   void nextTick(() => {
-    if (opener.isConnected && !(opener as HTMLButtonElement).disabled) {
-      opener.focus({ preventScroll: true })
-    } else {
-      focusSelectedGroupTitle()
+    const fallback = selectedGroupId.value !== null
+      ? document.getElementById(groupSettingsButtonId(selectedGroupId.value))
+      : null
+    const target = opener && opener.isConnected ? opener : fallback
+    if (target && !(target as HTMLButtonElement).disabled) {
+      target.focus({ preventScroll: true })
+      return
     }
+    focusSelectedGroupTitle()
   })
 }
 
@@ -721,6 +747,7 @@ async function focusManageTrigger(subscriptionId: number) {
 function handleCardKeydown(event: KeyboardEvent, sub: Subscription) {
   if (event.key !== 'Enter' && event.key !== ' ') return
   event.preventDefault()
+  if (event.repeat) return
   togglePanel(sub)
 }
 
@@ -909,6 +936,13 @@ function pausedBadge(sub: Subscription): string {
 function pausedBadgeTitle(sub: Subscription): string {
   if (sub.status === 0) return '该订阅已暂停'
   return '所属订阅组已暂停，RSS 不会输出该订阅'
+}
+
+function cardMainAriaLabel(sub: Subscription): string {
+  const badges = [filterBadge(sub), pausedBadge(sub)].filter(Boolean)
+  const badgeSummary = badges.length ? `，${badges.join('，')}` : ''
+  const action = activePanelId.value === sub.id ? '收起' : '展开'
+  return `${sub.bangumi.name}${badgeSummary}：${action}订阅工作区`
 }
 
 async function showGroupRss(group: SubscriptionGroup) {
