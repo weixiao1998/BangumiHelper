@@ -136,14 +136,6 @@
                 >
                   {{ typeBadgeLabel(bangumi.update_time) }}
                 </span>
-                <span
-                  v-if="updateTimeShort(bangumi)"
-                  class="calendar-card__updated"
-                  :title="updateTimeTitle(bangumi)"
-                  :aria-label="updateTimeTitle(bangumi)"
-                >
-                  {{ updateTimeShort(bangumi) }}
-                </span>
               </div>
               <div class="calendar-card__body">
                 <div class="calendar-card__title" :title="bangumi.name">{{ bangumi.name }}</div>
@@ -161,6 +153,14 @@
                     v-if="bangumi.seasons && bangumi.seasons.length"
                     :seasons="bangumi.seasons"
                   />
+                  <span
+                    v-if="updateTimeShort(bangumi)"
+                    class="calendar-card__updated"
+                    :title="updateTimeTitle(bangumi)"
+                    :aria-label="updateTimeTitle(bangumi)"
+                  >
+                    {{ updateTimeShort(bangumi) }}
+                  </span>
                 </div>
               </div>
             </el-card>
@@ -331,7 +331,9 @@ function updateTimeFull(bangumi: BangumiItem): string {
 
 function updateTimeShort(bangumi: BangumiItem): string {
   const full = updateTimeFull(bangumi)
-  return full ? `更新 ${full.slice(5)}` : ''
+  const date = full.slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return ''
+  return `${date.replace(/-/g, '/')}更新`
 }
 
 function updateTimeTitle(bangumi: BangumiItem): string {
@@ -1086,27 +1088,6 @@ onBeforeUnmount(() => {
   backdrop-filter: blur(4px);
 }
 
-.calendar-card__updated {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
-  max-width: calc(100% - 16px);
-  overflow: hidden;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.86);
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.12);
-  color: #5f6670;
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1.5;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
-  backdrop-filter: blur(6px);
-}
-
 .calendar-card__body {
   display: flex;
   flex: 1;
@@ -1149,6 +1130,19 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.calendar-card__updated {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: #909399;
+  font-size: 10px;
+  line-height: 1.4;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
 .calendar-card__subscribed {
   background: #edf6f0;
   color: #4b7d5d;
@@ -1160,8 +1154,9 @@ onBeforeUnmount(() => {
 }
 
 .calendar-card__meta :deep(.season-display) {
-  flex: 0 1 auto;
-  min-width: 0;
+  /* 先收缩季度摘要（保留 18px 以容纳 ⋯ 触发器），空间耗尽后才收缩右侧更新时间。 */
+  flex: 0 10000 auto;
+  min-width: 18px;
   overflow: hidden;
 }
 
@@ -1392,6 +1387,10 @@ onBeforeUnmount(() => {
     gap: 1px;
   }
 
+  .calendar-card__updated {
+    font-size: 9.5px;
+  }
+
   .calendar-card__subscribed,
   .calendar-card__gray-state {
     padding: 1px 2px;
@@ -1406,7 +1405,8 @@ onBeforeUnmount(() => {
   }
 
   .calendar-card__meta :deep(.season-display) {
-    min-width: 24px;
+    /* 极窄双列卡片优先保留更新时间，季度摘要通过 ⋯ 触发器查看完整列表。 */
+    min-width: 13px;
   }
 }
 
