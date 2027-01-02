@@ -1,6 +1,6 @@
 """蜜柑 API v1 的完整 seasons 幂等入库、灰色状态与旧数据兼容测试（不连数据库）。"""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -271,6 +271,266 @@ async def test_fetch_and_save_clears_start_date_when_upstream_clears_it():
     assert response.is_unaired is False
 
 
+@pytest.mark.asyncio
+async def test_fetch_and_save_marks_episode_pending_for_new_first_signal_and_changed_updated_at():
+    old = datetime(2026, 12, 1, 12, 0)
+    first_signal = datetime(2027, 1, 2, 9, 0, tzinfo=UTC)
+    changed_newer = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
+    new_bangumi_signal = datetime(2027, 1, 2, 11, 0, tzinfo=UTC)
+
+    existing_first_signal = Bangumi(
+        id=1,
+        name="首次信号",
+        keyword="100",
+        update_time="Mon",
+        status=0,
+        data_source="mikan",
+        source_updated_at=None,
+        is_gray=True,
+        episode_sync_pending_at=None,
+    )
+    existing_changed = Bangumi(
+        id=2,
+        name="时间变化",
+        keyword="200",
+        update_time="Mon",
+        status=0,
+        data_source="mikan",
+        source_updated_at=old,
+        is_gray=False,
+        episode_sync_pending_at=None,
+    )
+    existing_unchanged = Bangumi(
+        id=3,
+        name="时间不变",
+        keyword="300",
+        update_time="Mon",
+        status=0,
+        data_source="mikan",
+        # 模拟 MySQL 读出的 naive UTC 与数据源 aware UTC 表示同一时刻。
+        source_updated_at=datetime(2026, 12, 1, 12, 0),
+        is_gray=False,
+        episode_sync_pending_at=None,
+    )
+    existing_legacy_signal = Bangumi(
+        id=4,
+        name="旧数据首次信号",
+        keyword="250",
+        update_time="Mon",
+        status=0,
+        data_source="mikan",
+        source_updated_at=None,
+        is_gray=None,
+        episode_sync_pending_at=None,
+    )
+    session = _FakeSession(
+        bangumis=[existing_first_signal, existing_changed, existing_unchanged, existing_legacy_signal],
+        seasons=[],
+    )
+    source = _DummySource(
+        [
+            BangumiInfo(
+                name="首次信号",
+                keyword="100",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=first_signal,
+                is_gray=False,
+                seasons=[(2027, "冬")],
+            ),
+            BangumiInfo(
+                name="时间变化",
+                keyword="200",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=changed_newer,
+                is_gray=False,
+                seasons=[(2020, "冬")],
+            ),
+            BangumiInfo(
+                name="时间不变",
+                keyword="300",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=old.replace(tzinfo=UTC),
+                is_gray=False,
+                seasons=[(2020, "冬")],
+            ),
+            BangumiInfo(
+                name="旧数据首次信号",
+                keyword="250",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=first_signal,
+                # 旧数据源未提供灰卡状态，但明确给了非空 updatedAt。
+                is_gray=None,
+                seasons=[(2020, "冬")],
+            ),
+            BangumiInfo(
+                name="新番有信号",
+                keyword="400",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=new_bangumi_signal,
+                is_gray=False,
+                seasons=[(2020, "冬")],
+            ),
+            BangumiInfo(
+                name="新番无信号",
+                keyword="500",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=None,
+                is_gray=True,
+                seasons=[(2020, "冬")],
+            ),
+        ]
+    )
+
+    await source.fetch_and_save_bangumi(session, year=2020, season="冬")
+
+    assert existing_first_signal.source_updated_at == first_signal
+    assert existing_first_signal.episode_sync_pending_at == first_signal
+    assert existing_changed.source_updated_at == changed_newer
+    assert existing_changed.episode_sync_pending_at == changed_newer
+    assert existing_unchanged.source_updated_at == old.replace(tzinfo=UTC)
+    assert existing_unchanged.episode_sync_pending_at is None
+    assert existing_legacy_signal.source_updated_at == first_signal
+    assert existing_legacy_signal.episode_sync_pending_at == first_signal
+    assert existing_legacy_signal.is_gray is None
+
+    by_keyword = {item.keyword: item for item in session.bangumis}
+    assert by_keyword["400"].episode_sync_pending_at == new_bangumi_signal
+    assert by_keyword["500"].episode_sync_pending_at is None
+    assert by_keyword["500"].is_gray is True
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_save_preserves_pending_unchanged_and_clears_when_updated_at_is_null():
+    old = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    later_pending = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
+
+    unchanged_pending = Bangumi(
+        id=1,
+        name="未消费标记",
+        keyword="100",
+        update_time="Mon",
+        status=0,
+        data_source="mikan",
+        source_updated_at=old,
+        is_gray=False,
+        episode_sync_pending_at=later_pending,
+    )
+    cleared = Bangumi(
+        id=2,
+        name="清空 updatedAt",
+        keyword="200",
+        update_time="Mon",
+        status=0,
+        data_source="mikan",
+        source_updated_at=old,
+        is_gray=False,
+        episode_sync_pending_at=old,
+    )
+    newer_pending = Bangumi(
+        id=3,
+        name="保持最新优先级",
+        keyword="300",
+        update_time="Mon",
+        status=0,
+        data_source="mikan",
+        source_updated_at=old,
+        is_gray=False,
+        episode_sync_pending_at=later_pending,
+    )
+    session = _FakeSession(bangumis=[unchanged_pending, cleared, newer_pending], seasons=[])
+    source = _DummySource(
+        [
+            BangumiInfo(
+                name="未消费标记",
+                keyword="100",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=old,
+                is_gray=False,
+                seasons=[(2020, "冬")],
+            ),
+            BangumiInfo(
+                name="清空 updatedAt",
+                keyword="200",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=None,
+                is_gray=True,
+                seasons=[(2020, "冬")],
+            ),
+            BangumiInfo(
+                name="保持最新优先级",
+                keyword="300",
+                update_time="Mon",
+                data_source="mikan",
+                source_updated_at=old + timedelta(hours=1),
+                is_gray=False,
+                seasons=[(2020, "冬")],
+            ),
+        ]
+    )
+
+    await source.fetch_and_save_bangumi(session, year=2020, season="冬")
+
+    # 未变化不重复标记，但已有待同步标记不会被误清；新变化也不会降低已有优先级。
+    assert unchanged_pending.episode_sync_pending_at == later_pending
+    assert newer_pending.episode_sync_pending_at == later_pending
+    assert newer_pending.source_updated_at == old + timedelta(hours=1)
+    # 上游明确清空 updatedAt 时撤销待同步，同时保留 source_updated_at 的 None 语义。
+    assert cleared.source_updated_at is None
+    assert cleared.is_gray is True
+    assert cleared.episode_sync_pending_at is None
+
+
+@pytest.mark.asyncio
+async def test_historical_season_batch_refresh_queues_all_changed_bangumi_without_touching_response_shape():
+    old = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+    existing = [
+        Bangumi(
+            id=i + 1,
+            name=f"历史番 {i}",
+            keyword=str(1000 + i),
+            update_time="Mon",
+            status=0,
+            data_source="mikan",
+            source_updated_at=old,
+            is_gray=False,
+            episode_sync_pending_at=None,
+        )
+        for i in range(12)
+    ]
+    infos = [
+        BangumiInfo(
+            name=f"历史番 {i}",
+            keyword=str(1000 + i),
+            update_time="Mon",
+            data_source="mikan",
+            source_updated_at=datetime(2025, 1, 2, 0, i, tzinfo=UTC),
+            is_gray=False,
+            seasons=[(2020, "冬")],
+        )
+        for i in range(12)
+    ]
+    session = _FakeSession(bangumis=existing, seasons=[])
+    source = _DummySource(infos)
+
+    saved = await source.fetch_and_save_bangumi(session, year=2020, season="冬")
+
+    assert len(saved) == 12
+    assert [item.keyword for item in saved] == [str(1000 + i) for i in range(12)]
+    assert all(bangumi.episode_sync_pending_at == bangumi.source_updated_at for bangumi in existing)
+    # 内部调度字段不进入现有公开 Bangumi 响应模型。
+    payload = BangumiListResponse.model_validate(existing[0]).model_dump()
+    assert "episode_sync_pending_at" not in payload
+    assert "episode_backfill_next_page" not in payload
+
+
 def test_legacy_bangumi_data_without_air_fields_is_not_gray_and_compatible():
     legacy = Bangumi(
         id=1,
@@ -289,9 +549,19 @@ def test_legacy_bangumi_data_without_air_fields_is_not_gray_and_compatible():
     assert response.is_gray is None
     assert response.is_unaired is False
     assert response.model_dump()["is_unaired"] is False
+    assert response.model_dump().keys().isdisjoint(
+        {"episode_sync_pending_at", "episode_backfill_next_page", "episode_backfill_capped_total"}
+    )
 
     # 数据库列必须允许为空，兼容迁移前的既有数据
-    for column_name in ("start_date", "source_updated_at", "is_gray"):
+    for column_name in (
+        "start_date",
+        "source_updated_at",
+        "is_gray",
+        "episode_sync_pending_at",
+        "episode_backfill_next_page",
+        "episode_backfill_capped_total",
+    ):
         assert Bangumi.__table__.c[column_name].nullable is True
 
 

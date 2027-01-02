@@ -379,6 +379,65 @@ async def test_episodes_respects_max_page():
 
 
 @pytest.mark.asyncio
+async def test_episode_page_returns_has_more_total_with_single_request():
+    source = _make_source()
+    source._get_json = AsyncMock(
+        return_value={
+            "items": [
+                {
+                    "id": 401,
+                    "hash": "abc401",
+                    "title": "[A] 长番 401",
+                    "publishedAt": "2021-01-01T00:00:00",
+                }
+            ],
+            "page": 4,
+            "pageSize": 100,
+            "total": 1200,
+            "hasMore": True,
+        }
+    )
+
+    page = await source.fetch_episode_page("3887", page=4)
+
+    assert source._get_json.await_args.args == (
+        "/bangumi/3887/episodes",
+        {"page": 4, "pageSize": 100},
+    )
+    assert source._get_json.await_count == 1
+    assert page.page == 4
+    assert page.page_size == 100
+    assert page.total == 1200
+    assert page.has_more is True
+    assert [item.title for item in page.items] == ["[A] 长番 401"]
+    assert page.items[0].resource_id == "abc401"
+
+
+@pytest.mark.asyncio
+async def test_episode_page_clamps_requested_page_and_derives_has_more_without_flag():
+    source = _make_source()
+    source._get_json = AsyncMock(
+        return_value={
+            "items": [{"id": 1, "title": "[A] 番剧 01"}],
+            "page": 999,
+            "pageSize": 100,
+            "total": 6000,
+        }
+    )
+
+    page = await source.fetch_episode_page("3887", page=999, page_size=500)
+
+    assert source._get_json.await_args.args == (
+        "/bangumi/3887/episodes",
+        {"page": MAX_EPISODE_PAGES, "pageSize": 100},
+    )
+    # 游标按请求页号推进，即使上游 page 字段异常也不会错位。
+    assert page.page == MAX_EPISODE_PAGES
+    assert page.total == 6000
+    assert page.has_more is True
+
+
+@pytest.mark.asyncio
 async def test_episode_pagination_is_clamped_to_hard_limit():
     source = _make_source()
 

@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from loguru import logger
 from sqlalchemy import select
@@ -12,6 +12,12 @@ from app.models.models import Bangumi
 
 class DataSourceError(RuntimeError):
     """外部数据源请求失败（网络/超时/非 2xx/响应格式异常）。"""
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 @dataclass
@@ -40,6 +46,17 @@ class EpisodeSearchPage:
     total: int = 0
     page: int = 1
     page_size: int = 0
+    has_more: bool = False
+
+
+@dataclass
+class EpisodePage:
+    """番剧剧集列表的一页结果（供定时追更/低频历史回填复用分页元数据）。"""
+
+    items: list[EpisodeInfo]
+    page: int = 1
+    page_size: int = 0
+    total: int = 0
     has_more: bool = False
 
 
@@ -236,6 +253,7 @@ async def upsert_bangumi_infos(
     for bangumi_info in bangumi_list:
         bangumi = existing_by_keyword.get(bangumi_info.keyword)
         if bangumi is None:
+            pending_at = _as_utc(bangumi_info.source_updated_at)
             bangumi = Bangumi(
                 name=bangumi_info.name,
                 keyword=bangumi_info.keyword,
@@ -248,6 +266,8 @@ async def upsert_bangumi_infos(
                 start_date=bangumi_info.start_date,
                 source_updated_at=bangumi_info.source_updated_at,
                 is_gray=bangumi_info.is_gray,
+                # 新番首次带非空 updatedAt 即建立待同步优先任务；updatedAt 为空不标记。
+                episode_sync_pending_at=pending_at,
             )
             session.add(bangumi)
             existing_by_keyword[bangumi_info.keyword] = bangumi
@@ -266,10 +286,22 @@ async def upsert_bangumi_infos(
             # start_date 也显式写回（含 None）：上游清空 startDate 时清除本地旧值，
             # 避免 is_unaired 永久残留。
             bangumi.start_date = bangumi_info.start_date
-            # 数据源明确提供灰卡状态时再更新；updatedAt 为空也要显式写回 None
-            if bangumi_info.is_gray is not None:
-                bangumi.is_gray = bangumi_info.is_gray
+            # 数据源明确提供灰卡状态或非空 updatedAt 时更新；旧数据源两者都没给时保持本地值。
+            if bangumi_info.is_gray is not None or bangumi_info.source_updated_at is not None:
+                previous_updated_at = _as_utc(bangumi.source_updated_at)
+                incoming_updated_at = _as_utc(bangumi_info.source_updated_at)
+                if bangumi_info.is_gray is not None:
+                    bangumi.is_gray = bangumi_info.is_gray
                 bangumi.source_updated_at = bangumi_info.source_updated_at
+                # 日历刷新直接复用本次 API 的 updatedAt：新变化（含首次非空）标记待同步，
+                # 清空 updatedAt 则撤销待同步；不变时保留已有标记（可能尚未被剧集任务消费）。
+                if incoming_updated_at is None:
+                    bangumi.episode_sync_pending_at = None
+                elif previous_updated_at != incoming_updated_at:
+                    pending_at = _as_utc(bangumi.episode_sync_pending_at)
+                    bangumi.episode_sync_pending_at = (
+                        max(pending_at, incoming_updated_at) if pending_at is not None else incoming_updated_at
+                    )
 
     if added_new:
         await session.flush()  # 批量取得新番剧的 id

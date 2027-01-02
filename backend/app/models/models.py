@@ -50,6 +50,13 @@ class Bangumi(Base):
     # 剧集定时刷新（自适应退避）状态
     last_episode_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     episode_check_interval: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 秒
+    # 日历刷新检测到 updatedAt 新变化时的待同步标记（migration 016）。
+    # 存触发变化的上游 updatedAt，既作为持久化待办，也用于“最新变化优先”排序；成功后清空。
+    episode_sync_pending_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 长番历史回填游标（migration 016）：4..50 表示下一页要补的页号；None 表示无待办。
+    # 达到 50 页上限仍 has_more 时停止并记录 capped_total，避免反复从第 4 页重启。
+    episode_backfill_next_page: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    episode_backfill_capped_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
 

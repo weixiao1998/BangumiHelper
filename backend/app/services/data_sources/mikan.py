@@ -9,6 +9,7 @@ from app.services.data_sources.base import (
     BaseDataSource,
     DataSourceError,
     EpisodeInfo,
+    EpisodePage,
     EpisodeSearchPage,
     normalize_season_entries,
 )
@@ -327,6 +328,67 @@ class MikanDataSource(BaseDataSource):
             size_text=size_text,
         )
 
+    def _parse_episode_page(
+        self,
+        data: dict | None,
+        *,
+        requested_page: int,
+        requested_page_size: int,
+    ) -> EpisodePage:
+        raw_items = data.get("items") if data else None
+        if not isinstance(raw_items, list):
+            raw_items = []
+
+        items: list[EpisodeInfo] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            key = _episode_resource_key(item)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            info = self._parse_episode(item)
+            if info is not None:
+                items.append(info)
+
+        raw_total = data.get("total") if data else None
+        total = _safe_int(raw_total, 0)
+
+        raw_has_more = data.get("hasMore") if data else None
+        if isinstance(raw_has_more, bool):
+            has_more = raw_has_more
+        elif raw_total is not None:
+            has_more = requested_page * requested_page_size < total
+        else:
+            has_more = len(raw_items) >= requested_page_size and bool(items)
+
+        return EpisodePage(
+            items=items,
+            page=requested_page,
+            page_size=requested_page_size,
+            total=total,
+            has_more=has_more,
+        )
+
+    async def fetch_episode_page(
+        self, bangumi_id: str, page: int = 1, page_size: int = API_PAGE_SIZE
+    ) -> EpisodePage:
+        """获取剧集列表的单页结果及 hasMore/total/pages 元数据。"""
+        safe_page = max(1, min(int(page), MAX_EPISODE_PAGES))
+        safe_page_size = max(1, min(int(page_size), API_PAGE_SIZE))
+        path = f"/bangumi/{quote(str(bangumi_id), safe='')}/episodes"
+        data = await self._get_json(
+            path,
+            {"page": safe_page, "pageSize": safe_page_size},
+        )
+        return self._parse_episode_page(
+            data,
+            requested_page=safe_page,
+            requested_page_size=safe_page_size,
+        )
+
     async def fetch_episode_of_bangumi(
         self, bangumi_id: str, max_page: int = DEFAULT_EPISODE_MAX_PAGES
     ) -> list[EpisodeInfo]:
@@ -334,14 +396,21 @@ class MikanDataSource(BaseDataSource):
             page_limit = MAX_EPISODE_PAGES
         else:
             page_limit = max(1, min(int(max_page), MAX_EPISODE_PAGES))
-        path = f"/bangumi/{quote(str(bangumi_id), safe='')}/episodes"
-        items = await self._get_paginated(path, max_pages=page_limit)
 
         episodes: list[EpisodeInfo] = []
-        for item in items:
-            info = self._parse_episode(item)
-            if info is not None:
+        seen: set[str] = set()
+        for page in range(1, page_limit + 1):
+            page_data = await self.fetch_episode_page(bangumi_id, page=page)
+            added = False
+            for info in page_data.items:
+                key = info.resource_id or info.title
+                if key in seen:
+                    continue
+                seen.add(key)
                 episodes.append(info)
+                added = True
+            if not page_data.has_more or not page_data.items or not added:
+                break
         return episodes
 
     async def search_by_keyword(self, keyword: str, count: int = 3) -> list[EpisodeInfo]:

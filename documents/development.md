@@ -105,7 +105,10 @@ pnpm dev
      抛 `DataSourceError`（API 层统一返回 502）。
    - 剧集列表接口 `GET /api/bangumi/{id}/episodes?max_page=` 限制 `1..50`（默认 3，越界 422）；
      数据源内部 `fetch_episode_of_bangumi` 也会钳制到 1..50 页，避免上游异常 `hasMore` 或极大
-     `max_page` 造成无界请求。
+     `max_page` 造成无界请求。需要让剧集定时任务识别第 3 页 `has_more`/历史回填游标的数据源，
+     可额外实现 `fetch_episode_page(bangumi_id, page, page_size)`，返回
+     `EpisodePage(items, page, page_size, total, has_more)`；蜜柑已实现，未实现的数据源继续走
+     现有 `fetch_episode_of_bangumi(max_page=3)` 兼容路径。
    - `GET /api/bangumi/search` 的 `mode` 默认 `episode` 只保证旧调用不传 mode 时的默认模式语义，
      响应统一为新版 envelope，不再返回旧裸数组 `SearchResult`。
 4. 在 `services/data_sources/__init__.py` 的 `DATA_SOURCES` 字典中注册
@@ -121,10 +124,30 @@ pnpm dev
 - 手动季度刷新：`POST /api/bangumi/refresh?year=YYYY&season=春|夏|秋|冬`（管理员专用；`year`/`season`
   要么同时提供、要么都不提供以兼容全量刷新；`AnimeSeason` 校验季节与年份范围）。与定时日历刷新共用进程内
   `calendar_refresh_lock`，同一时间只允许一个日历刷新在跑，冲突时接口返回 409。
-- 剧集定时刷新：活跃番剧按自适应间隔（1h–12h）每轮最多刷新 20 个；停更（最近一集 >15 天）不是永久跳过，
-  而是每 24h 复查（每轮最多 10 个）并先请求轻量更新信号。仅当上游 `updatedAt` 与本地
-  `source_updated_at` 不同、本地时间戳晚于 `last_episode_check_at` 或本地无剧集时才拉取剧集；
-  无变化只记录检查结果，异常回滚且不推进检查时间（不做 429/5xx/超时退避）。
+- **日历信号驱动待同步**：定时当前季与管理员手动指定季刷新都复用 `fetch_and_save_bangumi`；
+  upsert 时直接用本次 API 已返回的 `updatedAt` 与旧 `source_updated_at` 比较，不额外请求详情：
+  新番、首次非空 `updatedAt`、`updatedAt` 变为新时间→持久化写入 `episode_sync_pending_at`（存该
+  `updatedAt` 作为待办与“最新变化优先”排序键）；`updatedAt` 清空→撤销待同步并写回
+  `source_updated_at=None`；不变→不重复标记（已有待同步标记也不会被误清）。所有字段来自 migration 016，
+  仅内部调度用，不进入公开响应。管理员批量/历史季刷新即使产生大量待同步标记，也按预算排队消费。
+- **剧集定时刷新**（整轮严格串行并发 1，每部/每页后 2s 节流）：
+  - 待同步项优先：每轮最多 10 部，按 `episode_sync_pending_at` 倒序，直接拉前 3 页（不再额外请求
+    详情信号）；成功后同一事务清空标记并推进 `last_episode_check_at`/自适应 CD，失败回滚且保留标记。
+  - 活跃兜底：当前季且已有 `source_updated_at` 信号的番剧，未变化时仅保留 24h 全量兜底（防止上游
+    `updatedAt` 异常/缺失漏集）；没有 `updatedAt` 或非当前季的活跃番剧保留 1h–12h 自适应 CD，每轮
+    另限 9 部，避免被待同步队列饿死。
+  - 停更复查：最近一集 >15 天仍不永久跳过，每 24h 复查一次轻量信号（每轮最多 10 部），只有上游
+    `updatedAt` 与本地不同、本地 `source_updated_at` 晚于 `last_episode_check_at` 或本地无剧集时才
+    拉前 3 页；无变化只推进检查时间；异常回滚且不推进（不做 429/5xx/超时退避）。
+  - 长番历史回填：一次最新同步仍取前 3 页；若第 3 页 `has_more=true` 且本地历史明显不完整（首次无
+    剧集或已知 `total` > 本地覆盖数），建立持久化游标 `episode_backfill_next_page=4`。回填为低优先级
+    独立预算：每轮最多 2 部/2 页（每部每轮 1 页）、严格串行 2s，按页号单调推进以应对最新页滚动造成
+    的页号漂移，写入按标题幂等且只补缺失种子/磁力，不覆盖既有 Episode id/链接（RSS GUID 稳定）。
+    到第 50 页（约 5000 条）或 `has_more=false` 停止；`total > 5000` 时持久化
+    `episode_backfill_capped_total` 并打告警，之后不再自动重排避免反复从第 4 页重启。
+- 整轮最坏请求预算：待同步 10×3 + 活跃兜底 9×3 + 停更 10×(1 信号+3 页) + 回填 2 页 = **99**，
+  不超过旧策略 20×3+10×(1+3)=100；日历刷新本身请求不变且不新增详情请求。待同步/活跃/停更/回填
+  四类预算互相独立，回填排在最后，不会阻塞当前季及时更新或待同步项。
 - 刷新过程中获取的 data source 一律在 `finally` 关闭，fetch/save 抛异常也不会泄漏连接；
   `refresh_episodes` 逐个关闭，单个 close 失败不影响其余 source。
 
@@ -150,7 +173,7 @@ pnpm dev
 | 搜索 bangumi | 0~2 次 `GET /search`（每页 100 条，最多前 2 页 200 条）+ 最多 12 次未入库详情 `GET /bangumi/{id}` | 搜索页复用上项缓存/singleflight；本地已入库记录不再补取详情；详情补齐限 12 个 ID、4 并发、单项 5s / 整体 7s |
 | 详情补齐 / source-cover / ensure 详情 | 缓存命中 0；未命中 1 次 `GET /bangumi/{id}` | 共享详情缓存：正缓存 300s、404 负缓存 60s；同 key singleflight 合并并发；详情上游进程级并发闸门 4 |
 | source-cover 封面图片 | 详情缓存命中 0；封面原图/缩略图磁盘缓存命中 0 | 先查详情缓存再决定是否建 source；未入库封面才下载并落盘缓存，下载自身 20s 超时 |
-| 剧集定时刷新 | 活跃每轮 ≤20 部 × 1..3 页（≤60 次）；24h 停更复查每轮 ≤10 部 ×（1 次轻量详情 + 变更时 1..3 页，≤40 次） | 两批独立数量上限；整轮严格串行（并发 1）且每部间 2s 节流，不并发打爆上游 |
+| 剧集定时刷新 | 待同步每轮 ≤10 部 × 1..3 页（≤30 次）；活跃兜底 ≤9 部 × 1..3 页（≤27 次）；24h 停更复查 ≤10 部 ×（1 次轻量详情 + 变更时 1..3 页，≤40 次）；长番回填独立 ≤2 部/2 页（≤2 次），合计最坏 ≤99 次 | 四类独立预算；整轮严格串行（并发 1）且每部/每页 2s 节流；回填最低优先级且每轮最多推进 1 页/部，不并发打爆上游 |
 | 详情页/手动剧集刷新 | 首次无本地剧集同步 1 页；已有剧集后台 1..2 页（10 分钟节流）；手动刷新 1..3 页 | `GET /api/bangumi/{id}/episodes?max_page=` 限制 1..50（默认 3） |
 
 搜索页缓存与详情缓存均为进程内短 TTL，不新增数据库表；不实现 429/5xx/超时重试退避。
