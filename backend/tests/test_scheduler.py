@@ -883,6 +883,47 @@ async def test_covered_old_season_with_signal_relies_on_daily_batch_without_per_
 
 
 @pytest.mark.asyncio
+async def test_covered_old_season_without_local_episodes_still_fetches_and_schedules_backfill(monkeypatch):
+    bangumi = _bangumi(
+        keyword="1100",
+        episodes=[],
+        source_updated_at=OLD_UPDATE,
+        last_episode_check_at=None,
+        seasons=[_season(2026, "秋")],
+    )
+    session = _FakeSession([bangumi])
+    pages = {
+        ("1100", page): EpisodePage(
+            items=[
+                EpisodeInfo(
+                    title=f"[A] 第 {page} 页",
+                    episode_number=page,
+                    resource_id=f"1100-{page}",
+                    publish_time=OLD_PUBLISH,
+                )
+            ],
+            page=page,
+            page_size=100,
+            total=1000,
+            has_more=True,
+        )
+        for page in (1, 2, 3)
+    }
+    source = _FakePagedSource(pages)
+    _setup(monkeypatch, session, source)
+    scheduler.record_calendar_refresh_success("mikan", 2026, "秋", [bangumi], refreshed_at=NOW)
+
+    await scheduler.refresh_episodes()
+
+    # 旧季覆盖的“零本地剧集”遗留行不能跳过：仍拉前 3 页并建立历史回填游标。
+    assert source.signal_calls == []
+    assert source.page_calls == [("1100", 1, 100), ("1100", 2, 100), ("1100", 3, 100)]
+    assert bangumi.episode_backfill_next_page == 4
+    assert bangumi.last_episode_check_at == NOW
+    assert len(session.added) == 3
+
+
+@pytest.mark.asyncio
 async def test_covered_quarter_empty_updated_at_skips_until_batch_signal_marks_pending(monkeypatch):
     covered = _bangumi(
         bangumi_id=1,

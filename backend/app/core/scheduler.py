@@ -13,7 +13,7 @@ from app.core.database import async_session_maker
 from app.core.utils import (
     current_anime_season,
     normalize_utc_second,
-    previous_anime_season,
+    recent_old_anime_seasons,
     utc_now,
 )
 from app.models.models import Bangumi, Episode
@@ -193,13 +193,8 @@ def _is_bangumi_covered_by_calendar_refresh(
     return bool(_calendar_covered_season_keys(bangumi, tracked_seasons, now))
 
 
-def _recent_old_seasons(current_year: int, current_season: str) -> list[tuple[int, str]]:
-    year, season = current_year, current_season
-    old_seasons: list[tuple[int, str]] = []
-    for _ in range(_OLD_SEASONS_BATCH_SIZE):
-        year, season = previous_anime_season(year, season)
-        old_seasons.append((year, season))
-    return old_seasons
+def _recent_old_seasons(now: datetime | None = None) -> list[tuple[int, str]]:
+    return recent_old_anime_seasons(now, _OLD_SEASONS_BATCH_SIZE)
 
 
 async def refresh_bangumi_calendar():
@@ -249,8 +244,7 @@ async def _refresh_calendar_season(source_name: str, year: int, season: str) -> 
 async def refresh_recent_old_seasons():
     """每日批量刷新最近 4 个旧季度（Asia/Shanghai），复用当前季的 fetch/save 与分页逻辑。"""
     logger.info(f"[Scheduler] Starting recent old seasons refresh at {datetime.now()}")
-    current_year, current_season = current_anime_season(utc_now())
-    old_seasons = _recent_old_seasons(current_year, current_season)
+    old_seasons = _recent_old_seasons(utc_now())
     for source_name in get_available_data_sources():
         for year, season in old_seasons:
             await _refresh_calendar_season(source_name, year, season)
@@ -510,7 +504,7 @@ async def refresh_episodes(max_bangumi: int | None = None):
     current_year, current_season = current_anime_season(now)
     tracked_seasons = {
         (current_year, current_season),
-        *_recent_old_seasons(current_year, current_season),
+        *_recent_old_seasons(now),
     }
     checked = 0
     refreshed = 0
@@ -582,9 +576,10 @@ async def refresh_episodes(max_bangumi: int | None = None):
                     covered_skipped += 1
                     continue
 
-                if calendar_covered and not has_current_season:
+                if calendar_covered and not has_current_season and bangumi.episodes:
                     # 旧季已覆盖且有 updatedAt 信号：日级批量刷新本身就是低频兜底，
-                    # 之后只等批量刷新变化写入 pending，不再逐部详情或全量拉取。
+                    # 之后只等批量刷新变化写入 pending，不再逐部详情或全量拉取；
+                    # 本地零剧集的遗留/边界行不能跳过，仍走活跃兜底拉取并建立回填游标。
                     covered_skipped += 1
                     continue
 
