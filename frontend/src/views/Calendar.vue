@@ -297,6 +297,21 @@ const pageStyle = computed(() => ({
 }))
 
 let calendarRequestId = 0
+let calendarSelectionGeneration = 0
+let isCalendarAlive = true
+
+function isCurrentCalendarResult(
+  requestId: number,
+  generation: number,
+  requestYear: number,
+  requestSeason: AnimeSeason,
+): boolean {
+  return isCalendarAlive
+    && requestId === calendarRequestId
+    && generation === calendarSelectionGeneration
+    && requestYear === year.value
+    && requestSeason === season.value
+}
 
 // 应用滚动容器是 MainLayout 的 .main-content（不是 window）。
 function findScrollRoot(): HTMLElement | null {
@@ -421,9 +436,16 @@ function bindQuickNav() {
   computeActiveKeyFromScroll()
 }
 
-async function resetAfterCalendarLoaded() {
+async function resetAfterCalendarLoaded(
+  requestId: number,
+  generation: number,
+  requestYear: number,
+  requestSeason: AnimeSeason,
+) {
   teardownQuickNav()
   await nextTick()
+  // nextTick 期间可能已切到新季度、发起新请求或卸载离开日历页，避免旧结果重置/残留共享滚动监听。
+  if (!isCurrentCalendarResult(requestId, generation, requestYear, requestSeason)) return
 
   const container = findScrollRoot()
   if (container) container.scrollTop = 0
@@ -465,6 +487,7 @@ function handleNavClick(item: QuickNavItem) {
 
 async function fetchCalendar() {
   const requestId = ++calendarRequestId
+  const generation = calendarSelectionGeneration
   const requestYear = year.value
   const requestSeason = season.value
   // 开始新请求时先停掉旧季度的滚动监听，避免旧导航继续响应。
@@ -488,7 +511,7 @@ async function fetchCalendar() {
 
   if (requestId !== calendarRequestId) return
   if (succeeded) {
-    await resetAfterCalendarLoaded()
+    await resetAfterCalendarLoaded(requestId, generation, requestYear, requestSeason)
     return
   }
 
@@ -496,6 +519,7 @@ async function fetchCalendar() {
   activeKey.value = ''
   teardownQuickNav()
   await nextTick()
+  if (!isCurrentCalendarResult(requestId, generation, requestYear, requestSeason)) return
   const container = findScrollRoot()
   if (container) container.scrollTop = 0
 }
@@ -578,7 +602,10 @@ function syncSelectionFromRoute() {
   if (!calendarQueryMatches(resolved)) {
     void navigateCalendarQuery(resolved, 'replace')
   }
-  if (changed) void fetchCalendar()
+  if (changed) {
+    calendarSelectionGeneration += 1
+    void fetchCalendar()
+  }
 }
 
 watch(
@@ -594,7 +621,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isCalendarAlive = false
   calendarRequestId += 1
+  calendarSelectionGeneration += 1
   teardownQuickNav()
 })
 </script>

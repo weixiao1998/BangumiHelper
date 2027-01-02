@@ -168,15 +168,29 @@ function positionMenu() {
       )
 
   // 先写入宽度，保证换行/高度测量准确。
-  menu.style.width = `${width}px`
+  const widthStyle = `${width}px`
+  if (menu.style.width !== widthStyle) menu.style.width = widthStyle
   const maxHeight = Math.min(viewportHeight * 0.6, 420)
   const menuHeight = Math.min(menu.scrollHeight, maxHeight)
   const belowTop = rect.bottom + MENU_GAP
   const maxTop = Math.max(VIEWPORT_MARGIN, viewportHeight - VIEWPORT_MARGIN - menuHeight)
   const top = Math.min(Math.max(belowTop, VIEWPORT_MARGIN), maxTop)
 
-  menuPosition.value = { top, left, width }
-  menuReady.value = true
+  const current = menuPosition.value
+  if (current.top !== top || current.left !== left || current.width !== width) {
+    menuPosition.value = { top, left, width }
+  }
+  if (!menuReady.value) menuReady.value = true
+}
+
+function ensureOptionVisibleInMenu(menu: HTMLElement, option: HTMLElement) {
+  const menuRect = menu.getBoundingClientRect()
+  const optionRect = option.getBoundingClientRect()
+  if (optionRect.top < menuRect.top) {
+    menu.scrollTop -= menuRect.top - optionRect.top
+  } else if (optionRect.bottom > menuRect.bottom) {
+    menu.scrollTop += optionRect.bottom - menuRect.bottom
+  }
 }
 
 function focusSelectedOption() {
@@ -184,7 +198,9 @@ function focusSelectedOption() {
   if (!menu) return
   const target = menu.querySelector<HTMLButtonElement>('.season-picker__option.is-selected')
     ?? menu.querySelector<HTMLButtonElement>('.season-picker__option')
-  target?.focus({ preventScroll: true })
+  if (!target) return
+  target.focus({ preventScroll: true })
+  ensureOptionVisibleInMenu(menu, target)
 }
 
 function openMenu() {
@@ -267,17 +283,13 @@ function handleMenuKeyDown(event: KeyboardEvent) {
   event.preventDefault()
   const nextOption = options[(nextIndex + options.length) % options.length]
   nextOption.focus({ preventScroll: true })
-  const menuRect = menu.getBoundingClientRect()
-  const optionRect = nextOption.getBoundingClientRect()
-  if (optionRect.top < menuRect.top) {
-    menu.scrollTop -= menuRect.top - optionRect.top
-  } else if (optionRect.bottom > menuRect.bottom) {
-    menu.scrollTop += optionRect.bottom - menuRect.bottom
-  }
+  ensureOptionVisibleInMenu(menu, nextOption)
 }
 
-function handleViewportChange() {
+function handleViewportChange(event?: Event) {
   if (!isOpen.value) return
+  // 菜单内部滚动不应触发整个浮层的重新定位。
+  if (event?.target instanceof Node && menuRef.value?.contains(event.target)) return
   if (menuRef.value) positionMenu()
 }
 
