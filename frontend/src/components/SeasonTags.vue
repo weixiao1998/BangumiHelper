@@ -41,6 +41,7 @@
         <div
           ref="listRef"
           class="season-popover__list"
+          role="group"
           tabindex="0"
           :aria-label="`全部季度列表 · ${allSeasons.length}`"
           @keydown="handleTabKeyDown"
@@ -52,7 +53,7 @@
             role="group"
             :aria-label="`${group.year} 年`"
           >
-            <span class="season-popover__year">{{ group.year }}</span>
+            <span class="season-popover__year" aria-hidden="true">{{ group.year }}</span>
             <div class="season-popover__seasons" role="list">
               <span
                 v-for="season in group.seasons"
