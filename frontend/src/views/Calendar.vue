@@ -6,10 +6,10 @@
         <el-select v-model="dataSource" placeholder="选择数据源" style="width: 150px" @change="fetchCalendar">
           <el-option label="蜜柑计划" value="mikan" />
         </el-select>
-        <el-select v-model="year" placeholder="年份" style="width: 110px" @change="fetchCalendar">
+        <el-select v-model="year" placeholder="年份" style="width: 110px" @change="handleYearChange">
           <el-option v-for="y in yearOptions" :key="y" :label="`${y} 年`" :value="y" />
         </el-select>
-        <el-select v-model="season" placeholder="季度" style="width: 110px" @change="fetchCalendar">
+        <el-select v-model="season" placeholder="季度" style="width: 110px" @change="handleSeasonChange">
           <el-option v-for="s in seasonOptions" :key="s.value" :label="s.label" :value="s.value" />
         </el-select>
         <el-button
@@ -37,7 +37,7 @@
             v-for="bangumi in day.bangumi_list"
             :key="bangumi.id"
             :class="['bangumi-card', { 'bangumi-card--gray': isGrayCard(bangumi) }]"
-            @click="router.push(`/bangumi/${bangumi.id}`)"
+            @click="openBangumi(bangumi)"
           >
             <img
               :src="coverThumb(bangumi.cover, 320)"
@@ -70,14 +70,24 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { bangumiApi } from '@/api'
 import SeasonTags from '@/components/SeasonTags.vue'
 import { useUserStore } from '@/stores/user'
 import { coverSrcset, coverThumb } from '@/utils/cover'
 import { grayState, typeBadgeLabel } from '@/utils/bangumi'
+import {
+  buildCalendarYearOptions,
+  calendarQueryForSelection,
+  getSeasonOptionsForYear,
+  isAnimeSeason,
+  isArrivedSeason,
+  resolveCalendarSelection,
+  type AnimeSeason,
+  type SeasonSelection,
+} from '@/utils/season'
 
 interface BangumiItem {
   id: number
@@ -98,6 +108,7 @@ interface CalendarDay {
 }
 
 const router = useRouter()
+const route = useRoute()
 const userStore = useUserStore()
 
 const loading = ref(false)
@@ -105,49 +116,24 @@ const refreshing = ref(false)
 const dataSource = ref('mikan')
 const calendarData = ref<CalendarDay[]>([])
 
-const initialShanghaiDate = getShanghaiDateParts()
-const year = ref(initialShanghaiDate.year)
-const season = ref(seasonFromMonth(initialShanghaiDate.month))
-const yearOptions = buildYearOptions()
-const seasonOptions = [
-  { value: '春', label: '春季' },
-  { value: '夏', label: '夏季' },
-  { value: '秋', label: '秋季' },
-  { value: '冬', label: '冬季' },
-]
+const initialSelection = resolveCalendarSelection(route.query.year, route.query.season)
+const year = ref(initialSelection.year)
+const season = ref<AnimeSeason>(initialSelection.season)
+const yearOptions = computed(() => buildCalendarYearOptions())
+const seasonOptions = computed(() => getSeasonOptionsForYear(year.value))
 
-function seasonFromMonth(month: number): string {
-  if (month >= 1 && month <= 3) return '冬'
-  if (month >= 4 && month <= 6) return '春'
-  if (month >= 7 && month <= 9) return '夏'
-  return '秋'
-}
-
-// 与后端 current_anime_season 一致：统一按北京时间 Asia/Shanghai 计算年份、月份和星期，
+// 与后端 current_anime_season 一致：统一按北京时间 Asia/Shanghai 计算星期，
 // 避免浏览器所在时区或 UTC 月初 8 小时错位。
-function getShanghaiDateParts(date = new Date()): { year: number; month: number; weekday: string } {
+function getShanghaiWeekday(date = new Date()): string {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
     weekday: 'short',
   }).formatToParts(date)
   const values: Record<string, string> = {}
   for (const part of parts) {
     if (part.type !== 'literal') values[part.type] = part.value
   }
-  return {
-    year: Number(values.year),
-    month: Number(values.month),
-    weekday: (values.weekday || '').toLowerCase(),
-  }
-}
-
-function buildYearOptions(): number[] {
-  const now = getShanghaiDateParts().year
-  const list: number[] = []
-  for (let y = now; y >= now - 6; y--) list.push(y)
-  return list
+  return (values.weekday || '').toLowerCase()
 }
 
 const weekdayNames: Record<string, string> = {
@@ -170,7 +156,7 @@ const weekdayOrder = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
 const specialDayOrder = ['movie', 'ova', 'web', 'unknown']
 
 function todayWeekdayKey(): string {
-  return getShanghaiDateParts().weekday
+  return getShanghaiWeekday()
 }
 
 function isToday(weekday: string): boolean {
@@ -219,15 +205,21 @@ function onImgError(e: Event) {
   img.src = '/placeholder.png'
 }
 
+let calendarRequestId = 0
+
 async function fetchCalendar() {
+  const requestId = ++calendarRequestId
+  const requestYear = year.value
+  const requestSeason = season.value
   loading.value = true
   try {
-    const response = await bangumiApi.getCalendar(dataSource.value, year.value, season.value)
+    const response = await bangumiApi.getCalendar(dataSource.value, requestYear, requestSeason)
+    if (requestId !== calendarRequestId) return
     calendarData.value = sortFromToday(response.data)
   } catch {
     // Error handled by interceptor
   } finally {
-    loading.value = false
+    if (requestId === calendarRequestId) loading.value = false
   }
 }
 
@@ -245,8 +237,94 @@ async function refreshCalendar() {
   }
 }
 
+function queryString(value: unknown): string | undefined {
+  if (Array.isArray(value)) return queryString(value[0])
+  return typeof value === 'string' ? value : undefined
+}
+
+function calendarQueryMatches(selection: SeasonSelection): boolean {
+  const target = calendarQueryForSelection(selection)
+  return queryString(route.query.year) === target.year
+    && queryString(route.query.season) === target.season
+}
+
+function buildCalendarQuery(selection: SeasonSelection): Record<string, string | string[]> {
+  const query: Record<string, string | string[]> = {}
+  for (const [key, value] of Object.entries(route.query)) {
+    if (key === 'year' || key === 'season' || value == null) continue
+    if (typeof value === 'string') {
+      query[key] = value
+    } else if (Array.isArray(value)) {
+      query[key] = value.filter((item): item is string => item !== null)
+    }
+  }
+  Object.assign(query, calendarQueryForSelection(selection))
+  return query
+}
+
+async function navigateCalendarQuery(selection: SeasonSelection, mode: 'push' | 'replace') {
+  if (calendarQueryMatches(selection)) return
+  const location = { path: route.path, query: buildCalendarQuery(selection) }
+  if (mode === 'replace') {
+    await router.replace(location)
+  } else {
+    await router.push(location)
+  }
+}
+
+function selectSeason(selection: SeasonSelection) {
+  year.value = selection.year
+  season.value = selection.season
+  void navigateCalendarQuery(selection, 'push')
+  void fetchCalendar()
+}
+
+function handleYearChange(nextYear: number) {
+  if (!yearOptions.value.includes(nextYear)) return
+  const options = getSeasonOptionsForYear(nextYear)
+  const nextSeason = options.some(option => option.value === season.value)
+    ? season.value
+    : options[0]?.value
+  if (!nextSeason) return
+  selectSeason({ year: nextYear, season: nextSeason })
+}
+
+function handleSeasonChange(nextSeason: string) {
+  if (!isAnimeSeason(nextSeason)) return
+  const selection: SeasonSelection = { year: year.value, season: nextSeason }
+  if (!isArrivedSeason(selection)) return
+  selectSeason(selection)
+}
+
+function openBangumi(bangumi: BangumiItem) {
+  void router.push({
+    path: `/bangumi/${bangumi.id}`,
+    query: calendarQueryForSelection({ year: year.value, season: season.value }),
+  })
+}
+
+function syncSelectionFromRoute() {
+  if (route.name !== 'Home') return
+  const resolved = resolveCalendarSelection(route.query.year, route.query.season)
+  const changed = resolved.year !== year.value || resolved.season !== season.value
+  year.value = resolved.year
+  season.value = resolved.season
+  if (!calendarQueryMatches(resolved)) {
+    void navigateCalendarQuery(resolved, 'replace')
+  }
+  if (changed) void fetchCalendar()
+}
+
+watch(
+  () => [route.query.year, route.query.season],
+  syncSelectionFromRoute,
+)
+
 onMounted(() => {
-  fetchCalendar()
+  if (!calendarQueryMatches(initialSelection)) {
+    void navigateCalendarQuery(initialSelection, 'replace')
+  }
+  void fetchCalendar()
 })
 </script>
 

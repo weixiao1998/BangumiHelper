@@ -1,6 +1,6 @@
 <template>
   <div class="page-container">
-    <el-page-header @back="router.back()">
+    <el-page-header @back="handleBack">
       <template #content>
         <span class="text-large font-600 mr-3">{{ bangumi?.name || '番剧详情' }}</span>
       </template>
@@ -178,6 +178,7 @@ import SubscriptionSettingsDialog from '@/components/SubscriptionSettingsDialog.
 import type { Subscription, SubscriptionGroup } from '@/types'
 import { ruleHasConditions } from '@/utils/filter'
 import { grayState, typeBadgeLabel } from '@/utils/bangumi'
+import { calendarQueryForSelection, resolveCalendarSelection } from '@/utils/season'
 
 dayjs.extend(utc)
 
@@ -216,6 +217,25 @@ interface SubscriptionCommand {
 
 const router = useRouter()
 const route = useRoute()
+
+function hasInAppHistoryBack(): boolean {
+  const historyState = window.history.state as { back?: unknown } | null
+  return typeof historyState?.back === 'string' && historyState.back.length > 0
+}
+
+function handleBack() {
+  // 从日历/搜索等站内入口进入时优先浏览器历史回退，保留来源页面与查询状态；
+  // 直接打开或新标签页无站内历史时回日历（若详情 URL 带有合法日历查询则沿用）。
+  if (hasInAppHistoryBack()) {
+    router.back()
+    return
+  }
+  const selection = resolveCalendarSelection(route.query.year, route.query.season)
+  void router.push({
+    path: '/',
+    query: calendarQueryForSelection(selection),
+  })
+}
 
 const loading = ref(true)
 const refreshing = ref(false)

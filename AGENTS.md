@@ -74,6 +74,7 @@ frontend/src/
 ├── router/index.ts          # 认证守卫
 ├── types.ts                 # 订阅/订阅组/规则字段共享类型
 ├── utils/filter.ts          # 规则表单转换与条件判断（不包含匹配逻辑）
+├── utils/season.ts          # 季度计算/可选季度/日历 URL 查询规范化（Asia/Shanghai，冬→春→夏→秋）
 ├── components/              # SubscriptionGroupDialog, SubscriptionSettingsDialog, FilterRuleForm
 ├── views/                   # Calendar, BangumiDetail, EpisodeDetail(免认证 RSS 落地页), Search, Subscriptions, Settings, Login, Register
 ├── layouts/MainLayout.vue
@@ -109,6 +110,7 @@ frontend/src/
 - **灰卡/未开播状态**: `bangumi.start_date`、`source_updated_at`、`is_gray`（migration 015，全部可空以兼容旧数据）；`is_gray=True` 表示蜜柑 `updatedAt` 为空（暂无资源），`is_unaired` 按 `start_date > now` 实时计算并在 API 输出。上游清空 `startDate`/`updatedAt` 时本地 `start_date`/`source_updated_at` 一并写回 None（避免 `is_unaired` 永久残留）；`start_date`/`source_updated_at` 在 JSON 响应中以带 `Z` 的 UTC ISO 8601 输出（不改变内部判定语义）。`Bangumi.status` 是历史未使用字段，不要复用。前端日历/详情按 `is_unaired` 显示“未开播”、按 `is_gray && !is_unaired` 显示“已开播 · 暂无资源”，日历卡片对两者加 `.bangumi-card--gray`；Movie/OVA/WEB 在日历卡片与详情页显示类型角标；卡片/详情 seasons 默认折叠为最近 2 季，其余用 `+N` 展开/收起（完整 seasons 仍入库保留）
 - **配置分层**: 引导配置（SECRET_KEY/DB_* 等）在 `.env`，改后需 `up -d` 重建容器；运行时配置（MIKAN_URL/代理/注册模式 等）存 DB，由管理 UI「系统设置」维护，即时生效；已弃用的 `mikan_username`/`mikan_password` 不再读写（旧 DB 行保留但不读取/不暴露）
 - **时间处理**: 后端统一使用 UTC 时间存储和传输，前端使用 `dayjs.utc().local()` 转为用户本地时间显示。时间工具函数位于 `app/core/utils.py`；当前番剧季度前后端统一按 `Asia/Shanghai` 判定（避免 UTC 月初 8 小时错位）
+- **日历季度选择与详情返回**: 前端统一用 `utils/season.ts` 按 Asia/Shanghai 与 冬→春→夏→秋 计算；日历与设置手动刷新只展示已到来季度（历史年四季，当前年截至当前季，无未来年/季），日历 `year/season` 与非当前季同步到 URL query（当前季不带参数，非法/未来参数以 `replace` 回退当前季）；从日历进入详情携带该 query，详情返回优先浏览器历史回退，无站内历史时回日历并沿用合法 query（不要把全局返回硬编码为日历）
 - **封面代理**: `GET /api/bangumi/{id}/cover` 免认证（`<img>` 无法携带 JWT header）；支持 `?w=`（64~1600）返回缩略图并缓存到 `{DATA_DIR}/covers`。列表/卡片用 `utils/cover.ts` 的 `coverThumb`/`coverSrcset` 按显示宽度取小图（避免浏览器把 1200px 原图大幅缩小导致线条发黑），详情页保持原图
 
 ## 详细文档索引

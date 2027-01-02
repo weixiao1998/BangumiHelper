@@ -50,7 +50,7 @@
                 v-model="refreshYear"
                 :disabled="refreshLoading"
                 style="width: 200px"
-                @change="clearRefreshStatus"
+                @change="handleRefreshYearChange"
               >
                 <el-option v-for="y in refreshYearOptions" :key="y" :label="`${y} 年`" :value="y" />
               </el-select>
@@ -144,11 +144,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, watch } from 'vue'
+import { computed, ref, reactive, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
 import { useUserStore } from '@/stores/user'
 import { userApi, bangumiApi, settingsApi, rssApi } from '@/api'
+import {
+  buildHistoryYearOptions,
+  getCurrentSeason,
+  getSeasonOptionsForYear,
+  type AnimeSeason,
+} from '@/utils/season'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -156,15 +162,11 @@ const activeTab = ref('profile')
 const dataSource = ref('mikan')
 const refreshLoading = ref(false)
 const refreshStatus = ref<{ type: 'success' | 'error'; message: string } | null>(null)
-const refreshYear = ref(getShanghaiYear())
-const refreshSeason = ref(currentShanghaiSeason())
-const refreshYearOptions = buildRefreshYearOptions()
-const seasonOptions = [
-  { value: '春', label: '春季' },
-  { value: '夏', label: '夏季' },
-  { value: '秋', label: '秋季' },
-  { value: '冬', label: '冬季' },
-]
+const currentRefreshSelection = getCurrentSeason()
+const refreshYear = ref(currentRefreshSelection.year)
+const refreshSeason = ref<AnimeSeason>(currentRefreshSelection.season)
+const refreshYearOptions = buildHistoryYearOptions()
+const seasonOptions = computed(() => getSeasonOptionsForYear(refreshYear.value))
 const passwordLoading = ref(false)
 const rssTokenLoading = ref(false)
 const passwordFormRef = ref<FormInstance>()
@@ -238,37 +240,12 @@ function clearRefreshStatus() {
   refreshStatus.value = null
 }
 
-// 与后端 current_anime_season 一致：默认选中北京时间当前年份与季度。
-function getShanghaiDateParts() {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-  }).formatToParts(new Date())
-  const values: Record<string, string> = {}
-  for (const part of parts) {
-    if (part.type !== 'literal') values[part.type] = part.value
+function handleRefreshYearChange(year: number) {
+  const options = getSeasonOptionsForYear(year)
+  if (!options.some(option => option.value === refreshSeason.value)) {
+    refreshSeason.value = options[0]?.value ?? getCurrentSeason().season
   }
-  return { year: Number(values.year), month: Number(values.month) }
-}
-
-function getShanghaiYear(): number {
-  return getShanghaiDateParts().year
-}
-
-function currentShanghaiSeason(): string {
-  const { month } = getShanghaiDateParts()
-  if (month >= 1 && month <= 3) return '冬'
-  if (month >= 4 && month <= 6) return '春'
-  if (month >= 7 && month <= 9) return '夏'
-  return '秋'
-}
-
-function buildRefreshYearOptions(): number[] {
-  const now = getShanghaiYear()
-  const years: number[] = []
-  for (let y = now; y >= 1970; y--) years.push(y)
-  return years
+  clearRefreshStatus()
 }
 
 function buildUserRssUrl(token: string) {
