@@ -110,7 +110,7 @@
                   type="button"
                   class="action action--manage"
                   :aria-expanded="activePanelId === sub.id"
-                  :aria-controls="managePanelId(sub.id)"
+                  :aria-controls="activePanelId === sub.id ? managePanelId(sub.id) : undefined"
                   :title="activePanelId === sub.id ? '收起订阅管理' : '展开订阅管理'"
                   @click="togglePanel(sub)"
                 >

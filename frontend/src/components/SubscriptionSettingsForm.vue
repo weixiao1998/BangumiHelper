@@ -227,19 +227,21 @@ function validateBeforeSave(): boolean {
     return false
   }
 
-  const minEpisode = form.value.min_episode
-  const maxEpisode = form.value.max_episode
-  if (
-    minEpisode !== null &&
-    minEpisode !== undefined &&
-    maxEpisode !== null &&
-    maxEpisode !== undefined &&
-    minEpisode > maxEpisode
-  ) {
-    episodeError.value = '最小集数不能大于最大集数'
-    ElMessage.warning(episodeError.value)
-    focusField('episode-range')
-    return false
+  if (mode.value === 'custom') {
+    const minEpisode = form.value.min_episode
+    const maxEpisode = form.value.max_episode
+    if (
+      minEpisode !== null &&
+      minEpisode !== undefined &&
+      maxEpisode !== null &&
+      maxEpisode !== undefined &&
+      minEpisode > maxEpisode
+    ) {
+      episodeError.value = '最小集数不能大于最大集数'
+      ElMessage.warning(episodeError.value)
+      focusField('episode-range')
+      return false
+    }
   }
 
   return true
