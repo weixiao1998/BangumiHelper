@@ -5,6 +5,8 @@ from app.core.utils import (
     current_anime_season,
     normalize_utc_second,
     parse_utc_datetime,
+    previous_anime_season,
+    recent_old_anime_seasons,
 )
 
 
@@ -74,3 +76,39 @@ def test_current_anime_season_uses_asia_shanghai_not_utc():
     assert current_anime_season(datetime(2027, 3, 31, 15, 30, tzinfo=UTC)) == (2027, "冬")
     # 传入无时区 datetime 按 UTC 解释，与工具链存储口径一致
     assert current_anime_season(datetime(2026, 12, 31, 16, 30)) == (2027, "冬")
+
+
+def test_previous_anime_season_handles_quarter_order_and_year_boundary():
+    assert previous_anime_season(2027, "冬") == (2026, "秋")
+    assert previous_anime_season(2027, "春") == (2027, "冬")
+    assert previous_anime_season(2027, "夏") == (2027, "春")
+    assert previous_anime_season(2027, "秋") == (2027, "夏")
+
+
+def test_recent_old_anime_seasons_cross_year_in_recent_to_old_order():
+    # 2027 冬 -> 2026 秋、2026 夏、2026 春、2026 冬
+    assert recent_old_anime_seasons(datetime(2027, 1, 2, 12, 0, tzinfo=UTC)) == [
+        (2026, "秋"),
+        (2026, "夏"),
+        (2026, "春"),
+        (2026, "冬"),
+    ]
+    assert recent_old_anime_seasons(datetime(2027, 4, 1, tzinfo=UTC), count=4) == [
+        (2027, "冬"),
+        (2026, "秋"),
+        (2026, "夏"),
+        (2026, "春"),
+    ]
+
+
+def test_recent_old_anime_seasons_uses_asia_shanghai_quarter_at_utc_boundary():
+    # 2026-12-31 16:30 UTC = 2027-01-01 00:30 上海，当前季已是 2027 冬
+    assert recent_old_anime_seasons(datetime(2026, 12, 31, 16, 30, tzinfo=UTC)) == [
+        (2026, "秋"),
+        (2026, "夏"),
+        (2026, "春"),
+        (2026, "冬"),
+    ]
+    # 2027-03-31 15:30 UTC 上海仍是 2027 冬；16:30 UTC 已进入 2027 春
+    assert recent_old_anime_seasons(datetime(2027, 3, 31, 15, 30, tzinfo=UTC))[0] == (2026, "秋")
+    assert recent_old_anime_seasons(datetime(2027, 3, 31, 16, 30, tzinfo=UTC))[0] == (2027, "冬")

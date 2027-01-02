@@ -11,7 +11,7 @@ from app.models.models import Bangumi, BangumiSeason, Episode
 from app.services.data_sources.base import BangumiUpdateSignal, DataSourceError, EpisodeInfo, EpisodePage
 
 NOW = datetime(2027, 1, 2, 12, 0, tzinfo=UTC)
-OLD_PUBLISH = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)  # 距今 32 天，> 15 天停更阈值
+OLD_PUBLISH = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)  # 距今 28 天，>15 且 <=30（24h 复查档）
 OLD_UPDATE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 NEW_UPDATE = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
 
@@ -266,6 +266,7 @@ def _episode(
 
 
 def _setup(monkeypatch, session: _FakeSession, source: _FakeSource, *, now: datetime = NOW) -> None:
+    scheduler.clear_calendar_refresh_coverage()
     monkeypatch.setattr(scheduler, "async_session_maker", lambda: _FakeSessionMaker(session))
     monkeypatch.setattr(scheduler, "get_available_data_sources", lambda: ["mikan"])
 
@@ -523,6 +524,10 @@ async def test_refresh_bangumi_calendar_closes_source_when_fetch_and_save_raises
 
     source = _FailingCalendarSource()
     session = _FakeSession([])
+    scheduler.clear_calendar_refresh_coverage()
+    scheduler.record_calendar_refresh_success(
+        "mikan", 2027, "冬", [], refreshed_at=datetime(2020, 1, 1, tzinfo=UTC)
+    )
     monkeypatch.setattr(scheduler, "async_session_maker", lambda: _FakeSessionMaker(session))
     monkeypatch.setattr(scheduler, "get_available_data_sources", lambda: ["mikan"])
     monkeypatch.setattr(scheduler, "current_anime_season", lambda: (2027, "冬"))
@@ -537,6 +542,56 @@ async def test_refresh_bangumi_calendar_closes_source_when_fetch_and_save_raises
     assert source.calls == [(2027, "冬")]
     assert source.closed == 1
     assert not scheduler.calendar_refresh_lock.locked()
+    assert not scheduler._coverage_is_fresh(
+        scheduler._calendar_refresh_coverage[("mikan", 2027, "冬")],
+        scheduler.utc_now(),
+    )
+    scheduler.clear_calendar_refresh_coverage()
+
+
+@pytest.mark.asyncio
+async def test_refresh_bangumi_calendar_waits_for_lock_instead_of_skipping(monkeypatch):
+    class _CalendarSource:
+        def __init__(self):
+            self.calls: list[tuple[int | None, str | None]] = []
+            self.closed = 0
+
+        async def fetch_and_save_bangumi(self, session, year=None, season=None):
+            self.calls.append((year, season))
+            return []
+
+        async def close(self):
+            self.closed += 1
+
+    source = _CalendarSource()
+    session = _FakeSession([])
+    monkeypatch.setattr(scheduler, "async_session_maker", lambda: _FakeSessionMaker(session))
+    monkeypatch.setattr(scheduler, "get_available_data_sources", lambda: ["mikan"])
+    monkeypatch.setattr(scheduler, "current_anime_season", lambda: (2027, "冬"))
+
+    async def fake_get_data_source(_name: str):
+        return source
+
+    monkeypatch.setattr(scheduler, "get_data_source", fake_get_data_source)
+    scheduler.clear_calendar_refresh_coverage()
+    test_lock = asyncio.Lock()
+    monkeypatch.setattr(scheduler, "calendar_refresh_lock", test_lock)
+
+    await test_lock.acquire()
+    try:
+        task = asyncio.create_task(scheduler.refresh_bangumi_calendar())
+        await asyncio.sleep(0)
+        assert source.calls == []
+        assert not task.done()
+    finally:
+        test_lock.release()
+
+    await task
+
+    assert source.calls == [(2027, "冬")]
+    assert source.closed == 1
+    assert not test_lock.locked()
+    scheduler.clear_calendar_refresh_coverage()
 
 
 @pytest.mark.asyncio
@@ -735,16 +790,24 @@ async def test_current_season_unchanged_signal_uses_24h_fallback_while_other_ban
     session = _FakeSession([current, non_current, missing_signal])
     source = _FakeSource(episodes=[])
     _setup(monkeypatch, session, source)
+    scheduler.record_calendar_refresh_success(
+        "mikan",
+        2027,
+        "冬",
+        [current, missing_signal],
+        refreshed_at=NOW,
+    )
 
     await scheduler.refresh_episodes()
 
-    # 当前季已有 updatedAt 信号且未变化：5h 不到 24h 兜底，不轮询。
+    # 当前季已被成功刷新覆盖且未满 24h：有信号只保留 24h 兜底，空 updatedAt 完全跳过例行拉取。
     assert "1100" not in [kw for kw, _ in source.episode_calls]
-    # 非当前季或缺失 updatedAt：保留原有 1h–12h 自适应兜底。
-    assert {kw for kw, _ in source.episode_calls} == {"1200", "1300"}
+    assert "1300" not in [kw for kw, _ in source.episode_calls]
+    # 未被本次覆盖范围命中的历史季番剧：保留原有 1h–12h 自适应兜底。
+    assert source.episode_calls == [("1200", scheduler._EPISODE_REFRESH_MAX_PAGE)]
     assert current.last_episode_check_at == NOW - timedelta(hours=5)
+    assert missing_signal.last_episode_check_at == NOW - timedelta(hours=5)
     assert non_current.last_episode_check_at == NOW
-    assert missing_signal.last_episode_check_at == NOW
 
 
 @pytest.mark.asyncio
@@ -760,11 +823,280 @@ async def test_current_season_signal_due_at_24h_safety_fallback(monkeypatch):
     session = _FakeSession([bangumi])
     source = _FakeSource(episodes=[])
     _setup(monkeypatch, session, source)
+    scheduler.record_calendar_refresh_success("mikan", 2027, "冬", [bangumi], refreshed_at=NOW)
 
     await scheduler.refresh_episodes()
 
     assert source.episode_calls == [("1100", scheduler._EPISODE_REFRESH_MAX_PAGE)]
     assert bangumi.last_episode_check_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_covered_current_stale_bangumi_skips_detail_and_uses_24h_full_fallback(monkeypatch):
+    bangumi = _bangumi(
+        keyword="1100",
+        episodes=[_episode("停更番", OLD_PUBLISH)],
+        source_updated_at=OLD_UPDATE,
+        last_episode_check_at=NOW - timedelta(hours=2),
+        seasons=[_season(2027, "冬")],
+    )
+    session = _FakeSession([bangumi])
+    source = _FakeSource(episodes=[])
+    _setup(monkeypatch, session, source)
+    scheduler.record_calendar_refresh_success("mikan", 2027, "冬", [bangumi], refreshed_at=NOW)
+
+    await scheduler.refresh_episodes()
+
+    # 当前季覆盖：不逐部请求详情 updatedAt；未满 24h 也不全量兜底。
+    assert source.signal_calls == []
+    assert source.episode_calls == []
+    assert bangumi.last_episode_check_at == NOW - timedelta(hours=2)
+
+    bangumi.last_episode_check_at = NOW - timedelta(hours=25)
+    await scheduler.refresh_episodes()
+
+    assert source.signal_calls == []
+    assert source.episode_calls == [("1100", scheduler._EPISODE_REFRESH_MAX_PAGE)]
+    assert bangumi.last_episode_check_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_covered_old_season_with_signal_relies_on_daily_batch_without_per_bangumi_fallback(monkeypatch):
+    bangumi = _bangumi(
+        keyword="1100",
+        episodes=[_episode("旧季停更番", OLD_PUBLISH)],
+        source_updated_at=OLD_UPDATE,
+        last_episode_check_at=NOW - timedelta(days=3),
+        seasons=[_season(2026, "秋")],
+    )
+    session = _FakeSession([bangumi])
+    source = _FakeSource(episodes=[])
+    _setup(monkeypatch, session, source)
+    scheduler.record_calendar_refresh_success("mikan", 2026, "秋", [bangumi], refreshed_at=NOW)
+
+    await scheduler.refresh_episodes()
+
+    # 最近 4 旧季由日级批量刷新信号兜底：覆盖新鲜时既不查详情也不再逐部拉 3 页。
+    assert source.signal_calls == []
+    assert source.episode_calls == []
+    assert bangumi.last_episode_check_at == NOW - timedelta(days=3)
+
+
+@pytest.mark.asyncio
+async def test_covered_quarter_empty_updated_at_skips_until_batch_signal_marks_pending(monkeypatch):
+    covered = _bangumi(
+        bangumi_id=1,
+        keyword="100",
+        episodes=[_episode("空信号番", OLD_PUBLISH)],
+        source_updated_at=None,
+        last_episode_check_at=None,
+        seasons=[_season(2027, "冬")],
+    )
+    outside_scope = _bangumi(
+        bangumi_id=2,
+        keyword="101",
+        episodes=[_episode("未覆盖番", OLD_PUBLISH, bangumi_id=2)],
+        source_updated_at=None,
+        last_episode_check_at=None,
+        seasons=[_season(2027, "冬")],
+    )
+    session = _FakeSession([covered, outside_scope])
+    source = _FakeSource(episodes=[])
+    _setup(monkeypatch, session, source)
+    # 同季但不在本次成功刷新返回范围（keyword）内的番剧不算覆盖。
+    scheduler.record_calendar_refresh_success("mikan", 2027, "冬", [covered], refreshed_at=NOW)
+
+    await scheduler.refresh_episodes()
+
+    assert source.signal_calls == ["101"]
+    assert source.episode_calls == []
+    assert covered.last_episode_check_at is None
+    assert outside_scope.last_episode_check_at == NOW
+
+    # 批量刷新随后拿到非空 updatedAt -> upsert 写入 pending -> 下一轮优先拉剧集。
+    covered.source_updated_at = NEW_UPDATE
+    covered.episode_sync_pending_at = NEW_UPDATE
+    source.episodes = [EpisodeInfo(title="[A] 新集", episode_number=2, publish_time=NOW)]
+    await scheduler.refresh_episodes()
+
+    assert source.episode_calls == [("100", scheduler._EPISODE_REFRESH_MAX_PAGE)]
+    assert covered.episode_sync_pending_at is None
+    assert covered.last_episode_check_at == NOW
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["failed", "expired", "cleared"])
+async def test_covered_stale_falls_back_to_detail_after_refresh_failure_or_expiry(monkeypatch, scenario):
+    bangumi = _bangumi(
+        keyword="1100",
+        episodes=[_episode("停更番", OLD_PUBLISH)],
+        source_updated_at=OLD_UPDATE,
+        last_episode_check_at=NOW - timedelta(days=2),
+        seasons=[_season(2026, "秋")],
+    )
+    session = _FakeSession([bangumi])
+    source = _FakeSource(signal=BangumiUpdateSignal(updated_at=OLD_UPDATE), episodes=[])
+    _setup(monkeypatch, session, source)
+    if scenario == "failed":
+        scheduler.record_calendar_refresh_success(
+            "mikan", 2026, "秋", [bangumi], refreshed_at=NOW - timedelta(hours=1)
+        )
+        scheduler.record_calendar_refresh_failure("mikan", 2026, "秋", failed_at=NOW)
+    elif scenario == "expired":
+        scheduler.record_calendar_refresh_success(
+            "mikan", 2026, "秋", [bangumi], refreshed_at=NOW - timedelta(hours=25)
+        )
+    else:
+        # 进程重启后覆盖状态清空。
+        scheduler.record_calendar_refresh_success("mikan", 2026, "秋", [bangumi], refreshed_at=NOW)
+        scheduler.clear_calendar_refresh_coverage()
+
+    await scheduler.refresh_episodes()
+
+    assert source.signal_calls == ["1100"]
+    assert source.episode_calls == []
+    assert bangumi.last_episode_check_at == NOW
+
+
+@pytest.mark.parametrize(
+    ("age", "expected"),
+    [
+        (timedelta(days=15), None),
+        (timedelta(days=15, seconds=1), scheduler._EPISODE_STALE_RECHECK_INTERVAL),
+        (timedelta(days=30), scheduler._EPISODE_STALE_RECHECK_INTERVAL),
+        (timedelta(days=30, seconds=1), scheduler._EPISODE_STALE_MID_INTERVAL),
+        (timedelta(days=90), scheduler._EPISODE_STALE_MID_INTERVAL),
+        (timedelta(days=90, seconds=1), scheduler._EPISODE_STALE_OLD_INTERVAL),
+        (timedelta(days=365), scheduler._EPISODE_STALE_OLD_INTERVAL),
+        (timedelta(days=365, seconds=1), scheduler._EPISODE_STALE_ANCIENT_INTERVAL),
+    ],
+)
+def test_stale_recheck_interval_boundaries_only_upgrade_after_threshold(age, expected):
+    assert scheduler._stale_recheck_interval(NOW - age, NOW) == expected
+    assert scheduler._stale_recheck_interval(None, NOW) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age_days", "interval"),
+    [
+        (16, scheduler._EPISODE_STALE_RECHECK_INTERVAL),
+        (40, scheduler._EPISODE_STALE_MID_INTERVAL),
+        (100, scheduler._EPISODE_STALE_OLD_INTERVAL),
+        (400, scheduler._EPISODE_STALE_ANCIENT_INTERVAL),
+    ],
+)
+async def test_stale_recheck_cadence_is_based_on_latest_episode_age(monkeypatch, age_days, interval):
+    bangumi = _bangumi(
+        episodes=[_episode("停更番", NOW - timedelta(days=age_days))],
+        last_episode_check_at=NOW - timedelta(seconds=interval - 60),
+    )
+    session = _FakeSession([bangumi])
+    source = _FakeSource(signal=BangumiUpdateSignal(updated_at=OLD_UPDATE))
+    _setup(monkeypatch, session, source)
+
+    await scheduler.refresh_episodes()
+    assert source.signal_calls == []
+
+    bangumi.last_episode_check_at = NOW - timedelta(seconds=interval + 1)
+    await scheduler.refresh_episodes()
+    assert source.signal_calls == ["100"]
+    assert bangumi.last_episode_check_at == NOW
+
+
+@pytest.mark.asyncio
+async def test_stale_batch_is_oldest_first_and_never_permanently_skips(monkeypatch):
+    staleness = [
+        _bangumi(
+            bangumi_id=i + 1,
+            keyword=str(700 + i),
+            episodes=[_episode(f"停更 {i}", OLD_PUBLISH, bangumi_id=i + 1)],
+            last_episode_check_at=NOW - timedelta(days=i + 2),
+        )
+        for i in range(scheduler._EPISODE_STALE_RECHECK_BATCH_SIZE + 2)
+    ]
+    session = _FakeSession(staleness)
+    source = _FakeSource(signal=BangumiUpdateSignal(updated_at=OLD_UPDATE))
+    _setup(monkeypatch, session, source)
+
+    await scheduler.refresh_episodes()
+    await scheduler.refresh_episodes()
+
+    oldest_first = [str(700 + i) for i in range(len(staleness) - 1, 1, -1)]
+    remaining = ["701", "700"]
+    assert source.signal_calls == [*oldest_first, *remaining]
+    assert all(bangumi.last_episode_check_at == NOW for bangumi in staleness)
+
+
+@pytest.mark.asyncio
+async def test_covered_stale_and_uncovered_stale_keep_independent_budgets(monkeypatch):
+    covered = [
+        _bangumi(
+            bangumi_id=i + 1,
+            keyword=str(8100 + i),
+            episodes=[_episode(f"覆盖停更 {i}", OLD_PUBLISH, bangumi_id=i + 1)],
+            source_updated_at=OLD_UPDATE,
+            last_episode_check_at=NOW - timedelta(hours=25),
+            seasons=[_season(2027, "冬")],
+        )
+        for i in range(scheduler._EPISODE_REFRESH_BATCH_SIZE)
+    ]
+    uncovered = [
+        _bangumi(
+            bangumi_id=100 + i,
+            keyword=str(8200 + i),
+            episodes=[_episode(f"未覆盖停更 {i}", OLD_PUBLISH, bangumi_id=100 + i)],
+            source_updated_at=OLD_UPDATE,
+            last_episode_check_at=NOW - timedelta(days=2),
+        )
+        for i in range(scheduler._EPISODE_STALE_RECHECK_BATCH_SIZE)
+    ]
+    session = _FakeSession([*covered, *uncovered])
+    source = _FakeSource(signal=BangumiUpdateSignal(updated_at=OLD_UPDATE), episodes=[])
+    _setup(monkeypatch, session, source)
+    scheduler.record_calendar_refresh_success("mikan", 2027, "冬", covered, refreshed_at=NOW)
+
+    await scheduler.refresh_episodes()
+
+    # 当前季覆盖停更番进入活跃 24h 兜底（占活跃预算 9），不消耗停更详情预算也不打详情信号。
+    assert [keyword for keyword, _ in source.episode_calls] == [b.keyword for b in covered]
+    assert source.signal_calls == [b.keyword for b in uncovered]
+    assert len(source.episode_calls) == scheduler._EPISODE_REFRESH_BATCH_SIZE
+    assert len(source.signal_calls) == scheduler._EPISODE_STALE_RECHECK_BATCH_SIZE
+
+
+@pytest.mark.asyncio
+async def test_start_scheduler_registers_old_season_24h_job_and_runs_both_batches_on_startup(monkeypatch):
+    events: list[str] = []
+    jobs: dict[str, object] = {}
+
+    class _FakeScheduler:
+        def add_job(self, func, trigger, id, replace_existing=True):
+            jobs[id] = trigger
+
+        def start(self):
+            events.append("start")
+
+    async def fake_calendar():
+        events.append("calendar")
+
+    async def fake_old_seasons():
+        events.append("old-seasons")
+
+    monkeypatch.setattr(scheduler, "AsyncIOScheduler", _FakeScheduler)
+    monkeypatch.setattr(scheduler, "scheduler", None)
+    monkeypatch.setattr(scheduler.settings, "SCHEDULER_ENABLED", True)
+    monkeypatch.setattr(scheduler, "refresh_bangumi_calendar", fake_calendar)
+    monkeypatch.setattr(scheduler, "refresh_recent_old_seasons", fake_old_seasons)
+
+    await scheduler.start_scheduler()
+
+    assert jobs["refresh_bangumi_calendar"].interval == timedelta(hours=scheduler.settings.CALENDAR_REFRESH_INTERVAL)
+    assert jobs["refresh_recent_old_seasons"].interval == timedelta(
+        hours=scheduler._OLD_SEASONS_REFRESH_INTERVAL_HOURS
+    )
+    assert jobs["refresh_episodes"].interval == timedelta(hours=scheduler.settings.EPISODE_REFRESH_INTERVAL)
+    assert events == ["start", "calendar", "old-seasons"]
 
 
 def test_backfill_scheduling_requires_page3_has_more_and_incomplete_local_history():

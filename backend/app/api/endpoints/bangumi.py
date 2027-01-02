@@ -12,7 +12,11 @@ from sqlalchemy.orm import selectinload
 from app.api.endpoints.auth import get_current_active_user
 from app.core.constants import AnimeSeason
 from app.core.database import async_session_maker, get_async_session
-from app.core.scheduler import calendar_refresh_lock
+from app.core.scheduler import (
+    calendar_refresh_lock,
+    record_calendar_refresh_failure,
+    record_calendar_refresh_success,
+)
 from app.core.utils import utc_now
 from app.models.models import Bangumi, BangumiSeason, Episode, Subscription, User
 from app.schemas import (
@@ -455,10 +459,16 @@ async def refresh_bangumi_list(
     try:
         source = await get_data_source(data_source)
         bangumi_list = await source.fetch_and_save_bangumi(session, year=year, season=season)
+        if year is not None and season is not None:
+            record_calendar_refresh_success(data_source, year, season, bangumi_list)
     except DataSourceError as exc:
+        if year is not None and season is not None:
+            record_calendar_refresh_failure(data_source, year, season)
         logger.warning(f"[CalendarRefresh] Manual refresh failed for {data_source} {year} {season}: {exc}")
         raise
     except Exception:
+        if year is not None and season is not None:
+            record_calendar_refresh_failure(data_source, year, season)
         logger.exception(f"[CalendarRefresh] Manual refresh error for {data_source} {year} {season}")
         raise
     finally:

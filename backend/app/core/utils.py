@@ -68,3 +68,32 @@ def current_anime_season(now: datetime | None = None) -> tuple[int, str]:
     else:
         season = "秋"
     return shanghai_now.year, season
+
+
+_ANIME_SEASON_CHRONOLOGICAL_ORDER = ("冬", "春", "夏", "秋")
+
+
+def previous_anime_season(year: int, season: str) -> tuple[int, str]:
+    """返回指定季度的上一个季度（跨年时年份减 1，例如 2027 冬 -> 2026 秋）。"""
+    try:
+        index = _ANIME_SEASON_CHRONOLOGICAL_ORDER.index(season)
+    except ValueError as exc:
+        raise ValueError(f"无效的季度: {season}") from exc
+    if index == 0:
+        return year - 1, _ANIME_SEASON_CHRONOLOGICAL_ORDER[-1]
+    return year, _ANIME_SEASON_CHRONOLOGICAL_ORDER[index - 1]
+
+
+def recent_old_anime_seasons(now: datetime | None = None, count: int = 4) -> list[tuple[int, str]]:
+    """基于 Asia/Shanghai 当前季度返回最近 ``count`` 个旧季度（由近到远）。
+
+    例如当前为 2027 冬时返回：2026 秋、2026 夏、2026 春、2026 冬。
+    """
+    if count < 0:
+        raise ValueError("count 不能为负数")
+    year, season = current_anime_season(now)
+    result: list[tuple[int, str]] = []
+    for _ in range(count):
+        year, season = previous_anime_season(year, season)
+        result.append((year, season))
+    return result

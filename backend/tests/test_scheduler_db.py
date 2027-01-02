@@ -11,16 +11,18 @@ from sqlalchemy.pool import NullPool
 from app.core import scheduler
 from app.core.database import Base
 from app.core.utils import normalize_utc_second
-from app.models.models import Bangumi, Episode
+from app.models.models import Bangumi, BangumiSeason, Episode
 from app.services.data_sources.base import (
+    BangumiInfo,
     BangumiUpdateSignal,
     DataSourceError,
     EpisodeInfo,
     EpisodePage,
+    upsert_bangumi_infos,
 )
 
 NOW = datetime(2027, 1, 2, 12, 0, tzinfo=UTC)
-OLD_PUBLISH = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+OLD_PUBLISH = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)  # 距今 28 天（24h 复查档）
 OLD_UPDATE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 NEW_UPDATE = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
 
@@ -90,6 +92,7 @@ def _patch_source(monkeypatch, source: _DbSource) -> None:
     async def fake_get_data_source(_name: str):
         return source
 
+    scheduler.clear_calendar_refresh_coverage()
     monkeypatch.setattr(scheduler, "get_available_data_sources", lambda: ["mikan"])
     monkeypatch.setattr(scheduler, "get_data_source", fake_get_data_source)
     monkeypatch.setattr(scheduler, "utc_now", lambda: NOW)
@@ -302,3 +305,112 @@ async def test_pending_clear_preserves_concurrently_written_newer_marker(monkeyp
         assert row.episode_sync_pending_at is None
         assert normalize_utc_second(row.last_episode_check_at) == NOW
         assert {ep.title for ep in row.episodes} == {"[100] 第 1 集", "[100] 第 2 集"}
+
+
+@pytest.mark.asyncio
+async def test_old_season_calendar_refresh_pending_signal_syncs_episodes_and_keeps_seasons(
+    monkeypatch, sqlite_session_factory
+):
+    existing = Bangumi(
+        name="番剧 100",
+        keyword="100",
+        status=0,
+        data_source="mikan",
+        source_updated_at=OLD_UPDATE,
+        is_gray=False,
+    )
+    existing.seasons = [BangumiSeason(year=2025, season="冬")]
+    async with sqlite_session_factory() as session:
+        session.add(existing)
+        await session.commit()
+
+    class _CalendarSource:
+        def __init__(self):
+            self.calls: list[tuple[int | None, str | None]] = []
+            self.closed = 0
+
+        async def fetch_and_save_bangumi(self, session, year=None, season=None):
+            self.calls.append((year, season))
+            if (year, season) != (2026, "秋"):
+                return []
+            info = BangumiInfo(
+                name="番剧 100",
+                keyword="100",
+                data_source="mikan",
+                seasons=[(2026, "秋")],
+                source_updated_at=NEW_UPDATE,
+                is_gray=False,
+            )
+            await upsert_bangumi_infos(session, [info])
+            return [info]
+
+        async def close(self):
+            self.closed += 1
+
+    calendar_source = _CalendarSource()
+
+    async def fake_get_calendar_source(_name: str):
+        return calendar_source
+
+    scheduler.clear_calendar_refresh_coverage()
+    monkeypatch.setattr(scheduler, "async_session_maker", sqlite_session_factory)
+    monkeypatch.setattr(scheduler, "get_available_data_sources", lambda: ["mikan"])
+    monkeypatch.setattr(scheduler, "get_data_source", fake_get_calendar_source)
+    monkeypatch.setattr(scheduler, "utc_now", lambda: NOW)
+    monkeypatch.setattr(scheduler, "_EPISODE_REFRESH_SLEEP_SECONDS", 0.0)
+
+    try:
+        await scheduler.refresh_recent_old_seasons()
+
+        assert calendar_source.calls == [
+            (2026, "秋"),
+            (2026, "夏"),
+            (2026, "春"),
+            (2026, "冬"),
+        ]
+        assert calendar_source.closed == 4
+        coverage = scheduler._calendar_refresh_coverage[("mikan", 2026, "秋")]
+        assert scheduler._coverage_is_fresh(coverage, NOW)
+        assert coverage.keywords == {"100"}
+
+        async with sqlite_session_factory() as session:
+            row = (
+                await session.execute(
+                    select(Bangumi)
+                    .options(selectinload(Bangumi.episodes), selectinload(Bangumi.seasons))
+                    .where(Bangumi.keyword == "100")
+                )
+            ).scalar_one()
+            assert normalize_utc_second(row.source_updated_at) == NEW_UPDATE
+            assert normalize_utc_second(row.episode_sync_pending_at) == NEW_UPDATE
+            assert {(season.year, season.season) for season in row.seasons} == {
+                (2025, "冬"),
+                (2026, "秋"),
+            }
+
+        episode_source = _DbSource(
+            pages={("100", 1): _page("100")},
+            signals={"100": BangumiUpdateSignal(updated_at=NEW_UPDATE)},
+        )
+
+        async def fake_get_episode_source(_name: str):
+            return episode_source
+
+        monkeypatch.setattr(scheduler, "get_data_source", fake_get_episode_source)
+        await scheduler.refresh_episodes()
+
+        # 旧季 updatedAt 变化写入的 pending 直接拉剧集，无需额外请求详情 updatedAt。
+        assert episode_source.calls == [("page", "100", 1)]
+        async with sqlite_session_factory() as session:
+            row = (
+                await session.execute(
+                    select(Bangumi)
+                    .options(selectinload(Bangumi.episodes))
+                    .where(Bangumi.keyword == "100")
+                )
+            ).scalar_one()
+            assert row.episode_sync_pending_at is None
+            assert normalize_utc_second(row.last_episode_check_at) == NOW
+            assert [episode.title for episode in row.episodes] == ["[100] 第 1 集"]
+    finally:
+        scheduler.clear_calendar_refresh_coverage()
