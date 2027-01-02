@@ -34,6 +34,12 @@ export interface SubscriptionBangumi {
   name: string
   cover: string
   subtitle_groups?: string | null
+  update_time?: string
+  data_source?: string
+  start_date?: string | null
+  source_updated_at?: string | null
+  is_gray?: boolean | null
+  is_unaired?: boolean
 }
 
 /** 一条番剧订阅。 */
@@ -46,6 +52,36 @@ export interface Subscription {
   group: SubscriptionGroupBrief
   bangumi: SubscriptionBangumi
   filter: FilterRuleFields | null
+}
+
+/** 订阅工作区里的本地剧集条目（只读，不触发上游抓取）。 */
+export interface SubscriptionEpisodeItem {
+  id: number
+  title: string
+  subtitle_group: string | null
+  file_size: number | null
+  published_at: string | null
+  magnet_url: string | null
+  torrent_url: string | null
+  matches_rules: boolean
+}
+
+/** 字幕组分面：本地总数与当前生效规则命中数。 */
+export interface SubscriptionSubtitleGroupFacet {
+  subtitle_group: string
+  total_count: number
+  matched_count: number
+}
+
+export interface SubscriptionEpisodesResponse {
+  items: SubscriptionEpisodeItem[]
+  total: number
+  page: number
+  page_size: number
+  has_more: boolean
+  matched_total: number
+  all_total: number
+  subtitle_groups: SubscriptionSubtitleGroupFacet[]
 }
 
 export type SearchMode = 'bangumi' | 'episode'

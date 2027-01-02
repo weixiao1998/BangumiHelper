@@ -75,7 +75,7 @@ frontend/src/
 ├── types.ts                 # 订阅/订阅组/规则字段共享类型
 ├── utils/filter.ts          # 规则表单转换与条件判断（不包含匹配逻辑）
 ├── utils/season.ts          # 季度计算/可选季度/日历 URL 查询规范化（Asia/Shanghai，冬→春→夏→秋）
-├── components/              # SubscriptionGroupDialog, SubscriptionSettingsDialog, FilterRuleForm
+├── components/              # SubscriptionWorkspace, SubscriptionGroupDialog, SubscriptionSettingsDialog, FilterRuleForm
 ├── views/                   # Calendar, BangumiDetail, EpisodeDetail(免认证 RSS 落地页), Search, Subscriptions, Settings, Login, Register
 ├── layouts/MainLayout.vue
 └── @ 别名 → src/
@@ -99,6 +99,7 @@ frontend/src/
 - **订阅组**: 用户可创建多个 `subscription_groups`；每个组有一份组默认过滤规则、启用状态、组级 RSS token。每个用户至少保留一个组（注册自动创建「默认订阅组」，最后一个组不可删除）。删除有订阅的组必须显式 `delete_subscriptions=true`，前端二次确认后级联删除订阅
 - **订阅归属**: `subscriptions.group_id` 非空；同一番剧可订阅到多个组，但同一组内不允许重复。移动订阅到其他组时目标组内不能已有同一番剧
 - **过滤规则来源**: 订阅在任一时刻只有一份生效规则，由 `subscriptions.filter_mode` 决定（`inherit`=整份组默认规则 / `custom`=整份订阅自身规则），**互斥不叠加、不做字段级混搭**；**空规则（无条件）= 不过滤**；判定只在后端 `core/filter_utils.py` 实现一处，前端不得再复制一份（详情页用 `GET /subscriptions/{id}/filtering` 拿命中集）
+- **订阅工作区**: 「我的订阅」展开面板为内联工作区（<768px 改为全屏面板），复用 `SubscriptionWorkspace`。剧集列表走只读本地接口 `GET /api/subscriptions/{id}/episodes`（`scope=matched|all`、`subtitle_group` 名称/番剧字幕组 id、`page/page_size≤50`，后端复用 `filter_utils` 判定并返回 `matches_rules` 与字幕组分面）；该 GET 绝不访问蜜柑/触发上游抓取，本地无剧集时的「刷新剧集」仍走现有 `POST /api/bangumi/{id}/refresh-episodes`。首屏 10 条、加载更多每次 +10 去重、面板上限 50 条（超出跳番剧详情）；切 tab/字幕组只局部刷新右表，规则保存后静默重拉，不关闭面板
 - **组暂停**: `subscription_groups.status=0` 时整组暂停：组 feed 返回 404、用户级全部 feed 跳过；不修改组内订阅的 `status`
 - **RSS 类型**: 只有两类——组 feed `GET /api/rss/group/{id}?token=`（主入口）与用户级全部 feed `GET /api/rss/user/{id}?token=`；**没有**单订阅 feed、没有 `/downloaders/rss` 旧路径。token 只有用户级 + 组级两种
 - **RSS 条目语义**（对齐蜜柑 feed）: 条目 `<link>` 指向站内落地页 `/episode/{id}`（前端 `EpisodeDetail.vue`，数据由免认证的 `GET /api/bangumi/episodes/{id}` 提供），种子只放 `<enclosure>`；**不要**把种子/磁力写进 `<link>`，否则在阅读器里点标题会直接下载 .torrent。仅当该集没有种子文件、只有磁力时才让 `<link>` 退回 magnet（enclosure 无法承载磁力）。频道 `<image>` 指向 `{base}/feed-icon.png`（144×144，`frontend/public/`），阅读器只认它显示订阅源头像——站点的 favicon 不会被自动采用

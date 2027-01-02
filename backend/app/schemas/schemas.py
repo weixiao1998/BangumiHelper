@@ -281,6 +281,42 @@ class SubscriptionFilteringResponse(BaseModel):
     matched_episode_ids: list[int] = []
 
 
+class SubscriptionEpisodeItem(BaseModel):
+    """订阅工作区里的本地剧集条目（只读，不触发上游抓取）。"""
+
+    id: int
+    title: str
+    subtitle_group: str | None = None
+    file_size: float | None = None
+    published_at: datetime | None = None
+    magnet_url: str | None = None
+    torrent_url: str | None = None
+    matches_rules: bool = True
+
+    @field_serializer("published_at", when_used="json")
+    def _serialize_published_at(self, value: datetime | None) -> str | None:
+        return _serialize_utc_datetime(value)
+
+
+class SubscriptionSubtitleGroupFacet(BaseModel):
+    """字幕组分面：同时给出本地总数与当前生效规则命中数。"""
+
+    subtitle_group: str
+    total_count: int = 0
+    matched_count: int = 0
+
+
+class SubscriptionEpisodesResponse(BaseModel):
+    items: list[SubscriptionEpisodeItem] = []
+    total: int = 0
+    page: int = 1
+    page_size: int = 10
+    has_more: bool = False
+    matched_total: int = 0
+    all_total: int = 0
+    subtitle_groups: list[SubscriptionSubtitleGroupFacet] = []
+
+
 class BangumiFilterBase(BaseModel):
     include_keywords: str | None = None
     exclude_keywords: str | None = None

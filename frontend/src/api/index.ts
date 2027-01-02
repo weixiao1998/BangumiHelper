@@ -1,7 +1,12 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
-import type { BangumiDetailPayload, SearchMode, SearchResponse } from '@/types'
+import type {
+  BangumiDetailPayload,
+  SearchMode,
+  SearchResponse,
+  SubscriptionEpisodesResponse,
+} from '@/types'
 
 export const api = axios.create({
   baseURL: '/api',
@@ -97,6 +102,26 @@ export const subscriptionApi = {
   delete: (id: number) => api.delete(`/subscriptions/${id}`),
   // 当前生效的过滤规则来源与命中剧集（判定只由后端实现，前端不再复制一套）
   filtering: (id: number) => api.get(`/subscriptions/${id}/filtering`),
+  // 订阅工作区本地剧集（只读、后端分页；绝不触发上游抓取）
+  episodes: (
+    id: number,
+    params: {
+      scope?: 'matched' | 'all'
+      subtitle_group?: string
+      page?: number
+      page_size?: number
+      signal?: AbortSignal
+    } = {},
+  ) =>
+    api.get<SubscriptionEpisodesResponse>(`/subscriptions/${id}/episodes`, {
+      params: {
+        scope: params.scope ?? 'matched',
+        ...(params.subtitle_group ? { subtitle_group: params.subtitle_group } : {}),
+        ...(params.page != null ? { page: params.page } : {}),
+        ...(params.page_size != null ? { page_size: params.page_size } : {}),
+      },
+      signal: params.signal,
+    }),
   getFilter: (id: number) => api.get(`/subscriptions/${id}/filter`),
   createFilter: (id: number, data: object) => api.post(`/subscriptions/${id}/filter`, data),
   updateFilter: (id: number, data: object) => api.put(`/subscriptions/${id}/filter`, data),

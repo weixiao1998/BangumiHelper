@@ -36,7 +36,7 @@
         <div class="group-header">
           <div class="group-title-wrap">
             <div class="group-title-line">
-              <h3>{{ selectedGroup.name }}</h3>
+              <h3 :id="groupTitleId(selectedGroup.id)" tabindex="-1">{{ selectedGroup.name }}</h3>
               <el-tag v-if="selectedGroup.status === 0" type="info" size="small">已暂停</el-tag>
             </div>
             <p v-if="selectedGroup.description" class="group-description">{{ selectedGroup.description }}</p>
@@ -86,6 +86,9 @@
             v-for="sub in groupSubscriptions"
             :key="sub.id"
             class="subscription-card"
+            :class="{ 'subscription-card--active': activePanelId === sub.id }"
+            :id="subscriptionCardId(sub.id)"
+            tabindex="-1"
             shadow="hover"
             @click="router.push(`/bangumi/${sub.bangumi.id}`)"
           >
@@ -111,24 +114,34 @@
                   class="action action--manage"
                   :aria-expanded="activePanelId === sub.id"
                   :aria-controls="activePanelId === sub.id ? managePanelId(sub.id) : undefined"
-                  :title="activePanelId === sub.id ? '收起订阅管理' : '展开订阅管理'"
+                  :title="activePanelId === sub.id ? '收起订阅详情' : '展开订阅详情'"
                   @click="togglePanel(sub)"
                 >
-                  {{ activePanelId === sub.id ? '收起管理' : '展开管理' }}
+                  <span>{{ activePanelId === sub.id ? '收起' : '展开详情' }}</span>
+                  <el-icon class="manage-chevron" :class="{ 'is-open': activePanelId === sub.id }" aria-hidden="true">
+                    <ArrowDown />
+                  </el-icon>
                 </button>
                 <button type="button" class="action" title="订阅设置：所属组、过滤规则与暂停" @click="openSettings(sub)">
                   设置
                 </button>
-                <button type="button" class="action action--danger" title="取消订阅" @click="handleUnsubscribe(sub)">
+                <button
+                  type="button"
+                  class="action action--danger"
+                  :title="deletingId === sub.id ? '正在取消订阅' : '取消订阅'"
+                  :disabled="deletingId !== null"
+                  :aria-busy="deletingId === sub.id"
+                  @click="requestUnsubscribe(sub)"
+                >
                   取消
                 </button>
               </div>
             </div>
           </el-card>
 
-          <Transition name="inline-panel" mode="out-in">
+          <Transition v-if="!isMobile" name="inline-panel" mode="out-in">
             <section
-              v-if="activePanel"
+              v-if="activePanel && !isMobile"
               :id="managePanelId(activePanel.id)"
               :key="activePanel.id"
               class="inline-panel"
@@ -136,118 +149,57 @@
               role="region"
               :aria-label="`订阅管理：${activePanel.bangumi.name}`"
             >
-              <div class="panel-heading">
-                <div class="panel-heading__title">
-                  <span class="panel-kicker">订阅管理</span>
-                  <router-link class="panel-bangumi-link" :to="`/bangumi/${activePanel.bangumi.id}`">
-                    {{ activePanel.bangumi.name }}
-                  </router-link>
-                </div>
-                <button
-                  type="button"
-                  class="panel-collapse"
-                  title="收起订阅管理"
-                  @click="closePanel(activePanel.id)"
-                >
-                  收起
-                </button>
-              </div>
-
-              <div class="panel-top">
-                <div class="panel-info">
-                  <dl class="panel-meta">
-                    <div class="panel-meta__item">
-                      <dt>所属订阅组</dt>
-                      <dd class="panel-meta__group">{{ activeGroupName }}</dd>
-                    </div>
-                    <div class="panel-meta__item">
-                      <dt>订阅状态</dt>
-                      <dd>
-                        <span
-                          class="status-pill"
-                          :class="activePanel.status === 0 ? 'status-pill--paused' : 'status-pill--active'"
-                        >
-                          {{ activePanel.status === 0 ? '已暂停' : '启用' }}
-                        </span>
-                      </dd>
-                    </div>
-                    <div class="panel-meta__item">
-                      <dt>组状态</dt>
-                      <dd>
-                        <span
-                          class="status-pill"
-                          :class="activeGroupPaused ? 'status-pill--paused' : 'status-pill--active'"
-                        >
-                          {{ activeGroupPaused ? '已暂停' : '启用' }}
-                        </span>
-                      </dd>
-                    </div>
-                  </dl>
-                  <p v-if="activeGroupPaused" class="panel-hint">所属订阅组已暂停，组 RSS 暂不可用</p>
-                </div>
-
-                <div class="panel-actions">
-                  <button
-                    :id="editRulesButtonId(activePanel.id)"
-                    type="button"
-                    class="panel-action panel-action--primary"
-                    :disabled="panelBusy"
-                    @click="openSettings(activePanel, true)"
-                  >
-                    编辑规则
-                  </button>
-                  <button
-                    type="button"
-                    class="panel-action"
-                    :disabled="panelBusy"
-                    :aria-busy="statusPendingId === activePanel.id"
-                    @click="toggleSubscriptionStatus(activePanel)"
-                  >
-                    <template v-if="statusPendingId === activePanel.id">
-                      <el-icon class="is-loading" aria-hidden="true"><Loading /></el-icon>
-                      处理中…
-                    </template>
-                    <template v-else>{{ activePanel.status === 0 ? '启用订阅' : '暂停订阅' }}</template>
-                  </button>
-                  <button
-                    type="button"
-                    class="panel-action panel-action--danger"
-                    :disabled="panelBusy"
-                    :aria-busy="deletingId === activePanel.id"
-                    @click="handleUnsubscribe(activePanel)"
-                  >
-                    <template v-if="deletingId === activePanel.id">
-                      <el-icon class="is-loading" aria-hidden="true"><Loading /></el-icon>
-                      处理中…
-                    </template>
-                    <template v-else>取消订阅</template>
-                  </button>
-                  <router-link class="panel-action panel-link" :to="`/bangumi/${activePanel.bangumi.id}`">
-                    查看番剧详情
-                  </router-link>
-                </div>
-              </div>
-
-              <div class="panel-rule">
-                <div class="panel-rule__heading">
-                  <span class="rule-source-label">{{ activeRuleSourceLabel }}</span>
-                  <span v-if="inheritedHasStaleCustomRule" class="rule-stale-hint">
-                    自定义规则已保存但不生效
-                  </span>
-                </div>
-                <p v-if="activeRuleMode === 'inherit' && !groupHasRules" class="rule-empty">
-                  组未设置规则（不过滤）
-                </p>
-                <FilterRuleSummary
-                  v-else
-                  :rule="activeRuleMode === 'custom' ? activePanel.filter : activeGroupRule"
-                />
-              </div>
+              <SubscriptionWorkspace
+                :subscription="activePanel"
+                :group="activeGroup"
+                :mobile="false"
+                :refresh-token="workspaceRefreshToken"
+                :deleting="deletingId === activePanel.id"
+                :delete-locked="deletingId !== null"
+                @close="closePanel(activePanel.id)"
+                @edit-rules="openSettings(activePanel, true)"
+                @unsubscribe="requestUnsubscribe(activePanel)"
+                @updated="handleWorkspaceUpdated"
+              />
             </section>
           </Transition>
         </div>
       </section>
     </div>
+
+    <Teleport to="body">
+      <Transition name="mobile-workspace">
+        <div
+          v-if="isMobile && mobileDrawerVisible && mobilePanel"
+          class="mobile-workspace-overlay"
+          role="presentation"
+        >
+          <div
+            :id="managePanelId(mobilePanel.id)"
+            class="mobile-workspace-drawer"
+            role="dialog"
+            tabindex="-1"
+            aria-modal="true"
+            :aria-label="`订阅管理：${mobilePanel.bangumi.name}`"
+            @keydown="handleMobileDrawerKeydown"
+          >
+            <SubscriptionWorkspace
+              :subscription="mobilePanel"
+              :group="mobilePanelGroup"
+              :mobile="true"
+              :refresh-token="workspaceRefreshToken"
+              :deleting="deletingId === mobilePanel.id"
+              :delete-locked="deletingId !== null"
+              @close="closePanel(mobilePanel.id)"
+              @edit-rules="openSettings(mobilePanel, true)"
+              @unsubscribe="requestUnsubscribe(mobilePanel)"
+              @updated="handleWorkspaceUpdated"
+              @vue:mounted="handleMobileWorkspaceMounted"
+            />
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
 
     <el-dialog v-model="rssDialogVisible" :title="`组 RSS · ${rssGroup?.name || ''}`" width="520px">
       <p>将以下链接添加到 RSS 阅读器或下载工具中：</p>
@@ -301,10 +253,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { groupApi, rssApi, subscriptionApi } from '@/api'
-import FilterRuleSummary from '@/components/FilterRuleSummary.vue'
 import SubscriptionGroupDialog from '@/components/SubscriptionGroupDialog.vue'
 import SubscriptionSettingsDialog from '@/components/SubscriptionSettingsDialog.vue'
-import type { FilterRuleFields, Subscription, SubscriptionGroup } from '@/types'
+import SubscriptionWorkspace from '@/components/SubscriptionWorkspace.vue'
+import type { Subscription, SubscriptionGroup } from '@/types'
 import { coverThumb } from '@/utils/cover'
 import { parseSubtitleGroups, ruleHasConditions } from '@/utils/filter'
 
@@ -328,9 +280,14 @@ const rssGroup = ref<SubscriptionGroup | null>(null)
 const rssUrl = ref('')
 
 const activePanelId = ref<number | null>(null)
-const statusPendingId = ref<number | null>(null)
-const deletingId = ref<number | null>(null)
 const confirmVisible = ref(false)
+const deletingId = ref<number | null>(null)
+const workspaceRefreshToken = ref(0)
+const mobileDrawerVisible = ref(false)
+const isMobile = ref(window.innerWidth < 768)
+let pendingMobileFocusId: number | null = null
+let mobileCloseTimer: number | null = null
+let pendingSettingsFocus: { index: number; groupId: number } | null = null
 
 function gridColumnsForWidth(width: number): number {
   if (width < 768) return 2
@@ -371,28 +328,8 @@ const activeGroup = computed(() => {
   return groups.value.find(group => group.id === sub.group_id) || null
 })
 
-const activeGroupName = computed(
-  () => activeGroup.value?.name || activePanel.value?.group.name || '',
-)
-
-const activeGroupPaused = computed(() => {
-  const sub = activePanel.value
-  if (!sub) return false
-  return activeGroup.value ? activeGroup.value.status === 0 : sub.group.status === 0
-})
-
-const activeGroupRule = computed<FilterRuleFields | null>(() => activeGroup.value)
-const groupHasRules = computed(() => ruleHasConditions(activeGroup.value))
-
-const activeRuleMode = computed<'inherit' | 'custom'>(() =>
-  activePanel.value?.filter_mode === 'custom' ? 'custom' : 'inherit',
-)
-const activeRuleSourceLabel = computed(() =>
-  activeRuleMode.value === 'custom' ? '自定义过滤' : '继承组规则',
-)
-const inheritedHasStaleCustomRule = computed(
-  () => activeRuleMode.value === 'inherit' && ruleHasConditions(activePanel.value?.filter),
-)
+const mobilePanel = computed(() => activePanel.value)
+const mobilePanelGroup = computed(() => activeGroup.value)
 
 const activePanelIndex = computed(() => {
   const sub = activePanel.value
@@ -404,12 +341,6 @@ const activePanelRowStart = computed(() => {
   return Math.floor(activePanelIndex.value / gridColumns.value) + 2
 })
 
-const panelBusy = computed(() => {
-  const sub = activePanel.value
-  if (!sub) return false
-  return statusPendingId.value === sub.id || deletingId.value === sub.id
-})
-
 function manageTriggerId(subscriptionId: number): string {
   return `subscription-manage-trigger-${subscriptionId}`
 }
@@ -418,8 +349,12 @@ function managePanelId(subscriptionId: number): string {
   return `subscription-manage-panel-${subscriptionId}`
 }
 
-function editRulesButtonId(subscriptionId: number): string {
-  return `subscription-edit-rules-${subscriptionId}`
+function subscriptionCardId(subscriptionId: number): string {
+  return `subscription-card-${subscriptionId}`
+}
+
+function groupTitleId(groupId: number): string {
+  return `subscription-group-title-${groupId}`
 }
 
 function selectGroup(groupId: number) {
@@ -452,6 +387,7 @@ async function fetchData(options: { silent?: boolean } = {}) {
       !groupSubscriptions.value.some(sub => sub.id === activePanelId.value)
     ) {
       activePanelId.value = null
+      mobileDrawerVisible.value = false
     }
   } catch {
     // Error handled by interceptor
@@ -482,10 +418,11 @@ function openEditGroup(group: SubscriptionGroup) {
 }
 
 async function handleGroupSaved(group?: SubscriptionGroup) {
-  await fetchData()
+  await fetchData({ silent: activePanelId.value !== null })
   if (group?.id && groups.value.some(item => item.id === group.id)) {
     selectGroup(group.id)
   }
+  if (activePanelId.value !== null) workspaceRefreshToken.value += 1
 }
 
 async function toggleGroupStatus() {
@@ -494,7 +431,7 @@ async function toggleGroupStatus() {
   try {
     await groupApi.update(group.id, { status: group.status === 1 ? 0 : 1 })
     ElMessage.success(group.status === 1 ? '订阅组已暂停' : '订阅组已启用')
-    await fetchData()
+    await fetchData({ silent: true })
   } catch {
     // Error handled by interceptor
   }
@@ -534,6 +471,7 @@ async function handleDeleteGroup(group: SubscriptionGroup) {
 }
 
 function openSettings(sub: Subscription, fromPanel = false) {
+  pendingSettingsFocus = null
   settingsTarget.value = sub
   settingsOriginPanelId.value = fromPanel ? sub.id : null
   settingsVisible.value = true
@@ -546,20 +484,47 @@ function occupiedGroupIdsFor(sub: Subscription): number[] {
 }
 
 async function handleSubscriptionSaved() {
-  // 原地刷新，不到骨架屏，保持内联面板与滚动位置。
+  const target = settingsTarget.value
+  const shouldRefreshWorkspace = Boolean(target && activePanelId.value === target.id)
+  const previousIndex = target
+    ? groupSubscriptions.value.findIndex(sub => sub.id === target.id)
+    : -1
+  // 原地刷新，不回到骨架屏，保持内联面板/抽屉、当前 tab 与滚动位置。
   await fetchData({ silent: true })
+  if (target && !groupSubscriptions.value.some(sub => sub.id === target.id)) {
+    pendingSettingsFocus = { index: previousIndex, groupId: target.group_id }
+  } else {
+    pendingSettingsFocus = null
+  }
+  if (shouldRefreshWorkspace) workspaceRefreshToken.value += 1
 }
 
 function handleSettingsClosed() {
   const originId = settingsOriginPanelId.value
   settingsOriginPanelId.value = null
+  if (pendingSettingsFocus) {
+    const { index, groupId } = pendingSettingsFocus
+    pendingSettingsFocus = null
+    void nextTick(() => {
+      const list = groupSubscriptions.value
+      if (list.length > 0) {
+        const next = list[Math.min(Math.max(index, 0), list.length - 1)]
+        const card = document.getElementById(subscriptionCardId(next.id))
+        card?.focus({ preventScroll: true })
+        card?.scrollIntoView({ block: 'nearest' })
+        return
+      }
+      document.getElementById(groupTitleId(groupId))?.focus({ preventScroll: true })
+    })
+    return
+  }
   if (originId === null) return
   if (activePanelId.value !== originId) return
   if (!groupSubscriptions.value.some(sub => sub.id === originId)) return
 
   void nextTick(() => {
     document
-      .getElementById(editRulesButtonId(originId))
+      .getElementById(`subscription-edit-rules-${originId}`)
       ?.focus({ preventScroll: true })
   })
 }
@@ -571,42 +536,137 @@ async function focusManageTrigger(subscriptionId: number) {
 }
 
 function togglePanel(sub: Subscription) {
-  activePanelId.value = activePanelId.value === sub.id ? null : sub.id
-  void focusManageTrigger(sub.id)
+  if (activePanelId.value === sub.id) {
+    closePanel(sub.id)
+    return
+  }
+  activePanelId.value = sub.id
+  if (isMobile.value) {
+    mobileDrawerVisible.value = true
+  } else {
+    void focusManageTrigger(sub.id)
+  }
 }
 
 function closePanel(subscriptionId = activePanelId.value) {
   if (subscriptionId === null) return
+  if (isMobile.value) {
+    pendingMobileFocusId = subscriptionId
+    if (activePanelId.value === subscriptionId) activePanelId.value = null
+    mobileDrawerVisible.value = false
+    // 等全屏面板过渡结束（或 reduced-motion 立即）后再恢复原卡片/触发按钮焦点。
+    if (mobileCloseTimer !== null) window.clearTimeout(mobileCloseTimer)
+    mobileCloseTimer = window.setTimeout(() => {
+      mobileCloseTimer = null
+      restoreMobileFocus()
+    }, prefersReducedMotion() ? 0 : 200)
+    return
+  }
   if (activePanelId.value === subscriptionId) activePanelId.value = null
   void focusManageTrigger(subscriptionId)
 }
 
-async function toggleSubscriptionStatus(sub: Subscription) {
-  if (statusPendingId.value !== null || deletingId.value === sub.id) return
+function prefersReducedMotion(): boolean {
+  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+}
 
-  const previousStatus = sub.status
-  const nextStatus = previousStatus === 0 ? 1 : 0
-
-  // 乐观更新卡片与面板；失败时回滚。请求错误提示由 API 拦截器统一给出。
-  statusPendingId.value = sub.id
-  sub.status = nextStatus
-  try {
-    const response = await subscriptionApi.update(sub.id, { status: nextStatus })
-    const updated = response.data as Subscription
-    if (updated && typeof updated === 'object') {
-      Object.assign(sub, updated)
+function restoreMobileFocus() {
+  if (activePanelId.value !== null) return
+  const focusId = pendingMobileFocusId
+  pendingMobileFocusId = null
+  if (focusId === null) return
+  void nextTick(() => {
+    const trigger = document.getElementById(manageTriggerId(focusId))
+    if (trigger) {
+      trigger.focus({ preventScroll: true })
+    } else {
+      document.getElementById(subscriptionCardId(focusId))?.focus({ preventScroll: true })
     }
-    ElMessage.success(nextStatus === 1 ? '订阅已启用' : '订阅已暂停')
-  } catch {
-    sub.status = previousStatus
-  } finally {
-    if (statusPendingId.value === sub.id) statusPendingId.value = null
+  })
+}
+
+function handleMobileWorkspaceMounted() {
+  // 全屏面板挂载后把初始焦点放到抽屉容器，使首个 Tab 命中顶部“收起/返回”按钮。
+  void nextTick(() => {
+    const drawer = document.querySelector<HTMLElement>('.mobile-workspace-drawer')
+    drawer?.focus({ preventScroll: true })
+  })
+}
+
+function hasVisibleElOverlay(): boolean {
+  return Array.from(document.querySelectorAll<HTMLElement>('.el-overlay')).some(
+    overlay => getComputedStyle(overlay).display !== 'none',
+  )
+}
+
+function handleMobileDrawerKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Tab') return
+  // 上层设置抽屉/确认框打开时，由上层自己的焦点管理负责。
+  if (hasVisibleElOverlay()) return
+
+  const root = event.currentTarget as HTMLElement | null
+  if (!root) return
+  const focusable = Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter(element => element.offsetParent !== null)
+  if (focusable.length === 0) {
+    event.preventDefault()
+    return
+  }
+
+  const active = document.activeElement as HTMLElement | null
+  const first = focusable[0]
+  const last = focusable[focusable.length - 1]
+  if (event.shiftKey) {
+    if (!active || active === root || active === first || !root.contains(active)) {
+      event.preventDefault()
+      last.focus()
+    }
+    return
+  }
+  if (active === last || !active || !root.contains(active)) {
+    event.preventDefault()
+    first.focus()
   }
 }
 
-async function handleUnsubscribe(sub: Subscription) {
-  if (deletingId.value !== null) return
+function handleWorkspaceUpdated(updated: Subscription) {
+  const target = subscriptions.value.find(item => item.id === updated?.id)
+  if (target && updated && typeof updated === 'object') {
+    Object.assign(target, updated)
+  }
+}
 
+function handleWorkspaceUnsubscribed(sub: Subscription) {
+  const index = groupSubscriptions.value.findIndex(item => item.id === sub.id)
+  const nextSub = groupSubscriptions.value[index + 1] || groupSubscriptions.value[index - 1] || null
+  const groupId = sub.group_id
+
+  subscriptions.value = subscriptions.value.filter(item => item.id !== sub.id)
+  if (activePanelId.value === sub.id) {
+    activePanelId.value = null
+    pendingMobileFocusId = null
+    mobileDrawerVisible.value = false
+  }
+
+  void nextTick(() => {
+    if (nextSub) {
+      const card = document.getElementById(subscriptionCardId(nextSub.id))
+      card?.focus({ preventScroll: true })
+      card?.scrollIntoView({ block: 'nearest' })
+      return
+    }
+    document.getElementById(groupTitleId(groupId))?.focus({ preventScroll: true })
+  })
+}
+
+async function requestUnsubscribe(sub: Subscription) {
+  // 卡片“取消”与工作区内“取消订阅”共用父级 deletingId 互斥锁：
+  // 确认框或延迟 DELETE 期间两个入口都会禁用/忽略再次触发。
+  if (deletingId.value !== null) return
+  deletingId.value = sub.id
   confirmVisible.value = true
   try {
     await ElMessageBox.confirm(`确定取消订阅「${sub.bangumi.name}」？`, '取消订阅', {
@@ -615,21 +675,20 @@ async function handleUnsubscribe(sub: Subscription) {
       cancelButtonText: '保留',
     })
   } catch {
+    if (deletingId.value === sub.id) deletingId.value = null
     return
   } finally {
     confirmVisible.value = false
   }
 
-  deletingId.value = sub.id
   try {
     await subscriptionApi.delete(sub.id)
-    subscriptions.value = subscriptions.value.filter(item => item.id !== sub.id)
-    if (activePanelId.value === sub.id) activePanelId.value = null
     ElMessage.success('取消订阅成功')
+    handleWorkspaceUnsubscribed(sub)
   } catch {
-    // Error handled by interceptor; keep card and panel.
+    // Error handled by interceptor; keep card and workspace.
   } finally {
-    deletingId.value = null
+    if (deletingId.value === sub.id) deletingId.value = null
   }
 }
 
@@ -707,7 +766,8 @@ function isOverlayOpen(): boolean {
     settingsVisible.value ||
     groupDialogVisible.value ||
     rssDialogVisible.value ||
-    confirmVisible.value
+    confirmVisible.value ||
+    (isMobile.value && mobileDrawerVisible.value)
   ) {
     return true
   }
@@ -718,13 +778,35 @@ function isOverlayOpen(): boolean {
 
 function handleKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.defaultPrevented) return
-  if (activePanelId.value === null || isOverlayOpen()) return
+  if (activePanelId.value === null) return
+  if (isMobile.value) {
+    if (!mobileDrawerVisible.value) return
+    if (settingsVisible.value || confirmVisible.value) return
+    if (hasVisibleElOverlay()) return
+    event.preventDefault()
+    closePanel()
+    return
+  }
+  if (isOverlayOpen()) return
   event.preventDefault()
   closePanel()
 }
 
 function handleResize() {
-  gridColumns.value = gridColumnsForWidth(window.innerWidth)
+  const width = window.innerWidth
+  gridColumns.value = gridColumnsForWidth(width)
+  const nextMobile = width < 768
+  if (nextMobile === isMobile.value) return
+  isMobile.value = nextMobile
+  if (mobileCloseTimer !== null) {
+    window.clearTimeout(mobileCloseTimer)
+    mobileCloseTimer = null
+  }
+  if (nextMobile && activePanelId.value !== null) {
+    mobileDrawerVisible.value = true
+  } else if (!nextMobile) {
+    mobileDrawerVisible.value = false
+  }
 }
 
 onMounted(() => {
@@ -736,6 +818,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', handleResize)
   window.removeEventListener('keydown', handleKeydown)
+  if (mobileCloseTimer !== null) window.clearTimeout(mobileCloseTimer)
 })
 </script>
 
@@ -1008,290 +1091,50 @@ onBeforeUnmount(() => {
   }
 }
 
+.subscription-card {
+  transition: transform 0.2s, box-shadow 0.2s, border-color 0.18s;
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary-light-5);
+    outline-offset: 2px;
+  }
+
+  &.subscription-card--active {
+    border-color: var(--el-color-primary-light-5);
+    box-shadow: 0 0 0 1px var(--el-color-primary-light-7), 0 2px 8px rgba(64, 158, 255, 0.08);
+  }
+
+  .action--manage {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+  }
+
+  .manage-chevron {
+    font-size: 11px;
+    transition: transform 0.2s ease;
+  }
+
+  .manage-chevron.is-open {
+    transform: rotate(180deg);
+  }
+}
+
 .inline-panel {
   grid-column: 1 / -1;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
   min-width: 0;
-  padding: 14px 16px 16px;
-  border: 1px solid var(--el-color-primary-light-7);
-  border-radius: 10px;
-  background: var(--el-color-primary-light-9);
-  box-shadow: 0 1px 2px rgba(64, 158, 255, 0.05);
-}
-
-.panel-heading {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
-
-.panel-heading__title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.panel-kicker {
-  color: var(--el-color-primary);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
-.panel-bangumi-link {
-  min-width: 0;
-  color: #303133;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-  text-decoration: none;
-
-  &:hover {
-    color: var(--el-color-primary);
-    text-decoration: underline;
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--el-color-primary-light-5);
-    outline-offset: 2px;
-  }
-}
-
-.panel-collapse {
-  flex: 0 0 auto;
-  min-height: 30px;
-  padding: 0 10px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.78);
-  color: #606266;
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: border-color 0.18s, color 0.18s, background 0.18s;
-
-  &:hover {
-    border-color: var(--el-color-primary-light-5);
-    background: #fff;
-    color: var(--el-color-primary);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--el-color-primary-light-5);
-    outline-offset: 2px;
-  }
-}
-
-.panel-top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  min-width: 0;
-}
-
-.panel-info {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-
-.panel-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 24px;
-  min-width: 0;
-}
-
-.panel-meta__item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: 13px;
-  line-height: 1.4;
-
-  dt {
-    color: #909399;
-    font-size: 12px;
-    white-space: nowrap;
-  }
-
-  dd {
-    min-width: 0;
-    margin: 0;
-    color: #303133;
-    overflow-wrap: anywhere;
-  }
-}
-
-.panel-meta__group {
-  font-weight: 600;
-}
-
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 8px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  font-size: 12px;
-  line-height: 18px;
-  white-space: nowrap;
-
-  &--active {
-    border-color: var(--el-color-primary-light-5);
-    background: #fff;
-    color: var(--el-color-primary-dark-2);
-  }
-
-  &--paused {
-    border-color: var(--el-border-color);
-    background: rgba(255, 255, 255, 0.65);
-    color: #909399;
-  }
-}
-
-.panel-hint {
-  margin: 0;
-  color: #909399;
-  font-size: 12px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.panel-actions {
-  display: flex;
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  max-width: 280px;
-}
-
-.panel-action {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-height: 34px;
-  padding: 0 11px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 8px;
-  background: #fff;
-  color: #606266;
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 1.2;
-  text-decoration: none;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.18s, border-color 0.18s, color 0.18s;
-
-  &:hover:not(:disabled) {
-    border-color: var(--el-color-primary-light-5);
-    background: #fff;
-    color: var(--el-color-primary);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--el-color-primary-light-5);
-    outline-offset: 2px;
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.65;
-  }
-
-  &--primary {
-    border-color: var(--el-color-primary-light-5);
-    color: var(--el-color-primary);
-
-    &:hover:not(:disabled) {
-      background: var(--el-color-primary-light-8);
-    }
-  }
-
-  &--danger {
-    border-color: var(--el-color-danger-light-7);
-    color: var(--el-color-danger);
-
-    &:hover:not(:disabled) {
-      border-color: var(--el-color-danger-light-5);
-      background: var(--el-color-danger-light-9);
-      color: var(--el-color-danger);
-    }
-  }
-}
-
-.panel-link {
-  color: #606266;
-
-  &:hover {
-    color: var(--el-color-primary);
-  }
-}
-
-.panel-rule {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  padding-top: 10px;
-  border-top: 1px solid rgba(64, 158, 255, 0.14);
-}
-
-.panel-rule__heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.rule-source-label {
-  display: inline-flex;
-  padding: 1px 8px;
   border: 1px solid var(--el-color-primary-light-6);
-  border-radius: 999px;
+  border-radius: 12px;
   background: #fff;
-  color: var(--el-color-primary);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 18px;
-}
-
-.rule-stale-hint {
-  color: #909399;
-  font-size: 12px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.rule-empty {
-  margin: 0;
-  color: #909399;
-  font-size: 12px;
-  line-height: 1.5;
+  box-shadow: 0 2px 8px rgba(64, 158, 255, 0.06);
+  overflow: hidden;
+  transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
 .inline-panel-enter-active,
 .inline-panel-leave-active {
-  transition: opacity 0.16s ease, transform 0.16s ease;
+  transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
 .inline-panel-enter-from,
@@ -1300,7 +1143,7 @@ onBeforeUnmount(() => {
   transform: translateY(-4px);
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767px) {
   .subscriptions-layout {
     flex-direction: column;
   }
@@ -1333,63 +1176,66 @@ onBeforeUnmount(() => {
   .subscription-card .action--manage {
     flex: 1 0 100%;
   }
+}
 
-  .inline-panel {
-    padding: 12px;
-  }
+.mobile-workspace-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  background: #fff;
+}
 
-  .panel-top {
-    flex-direction: column;
-    gap: 12px;
-  }
+.mobile-workspace-drawer {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #fff;
+}
 
-  .panel-info {
-    width: 100%;
-  }
+.mobile-workspace-drawer > :deep(.ws) {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
 
-  .panel-meta {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-  }
+.mobile-workspace-enter-active,
+.mobile-workspace-leave-active {
+  transition: opacity 0.2s ease;
+}
 
-  .panel-actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    width: 100%;
-    max-width: none;
-    justify-content: stretch;
-  }
+.mobile-workspace-enter-active .mobile-workspace-drawer,
+.mobile-workspace-leave-active .mobile-workspace-drawer {
+  transition: transform 0.2s ease;
+}
 
-  .panel-action {
-    width: 100%;
-    min-height: 44px;
-    padding: 0 8px;
-    font-size: 13px;
-    white-space: normal;
-    text-align: center;
-  }
+.mobile-workspace-enter-from,
+.mobile-workspace-leave-to {
+  opacity: 0;
+}
 
-  .panel-collapse {
-    min-height: 44px;
-    padding: 0 12px;
-  }
-
-  .panel-bangumi-link {
-    display: inline-flex;
-    align-items: center;
-    min-height: 44px;
-  }
+.mobile-workspace-enter-from .mobile-workspace-drawer,
+.mobile-workspace-leave-to .mobile-workspace-drawer {
+  transform: translateY(16px);
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .inline-panel,
   .inline-panel-enter-active,
   .inline-panel-leave-active,
+  .mobile-workspace-enter-active,
+  .mobile-workspace-leave-active,
+  .mobile-workspace-enter-active .mobile-workspace-drawer,
+  .mobile-workspace-leave-active .mobile-workspace-drawer,
   .subscription-card,
   .subscription-card .cover,
   .subscription-card .action,
-  .panel-collapse,
-  .panel-action {
+  .subscription-card .manage-chevron {
     transition: none !important;
   }
 
