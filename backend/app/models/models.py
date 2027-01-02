@@ -42,7 +42,8 @@ class Bangumi(Base):
     subtitle_groups: Mapped[str | None] = mapped_column(Text, nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 灰色/未放送状态（migration 015）：均允许为空，兼容迁移前的既有数据。
-    # start_date / source_updated_at 存 UTC；is_gray=None 表示旧数据/尚未同步，
+    # start_date / source_updated_at 存 UTC（source_updated_at 整秒，兼容 MySQL DATETIME(0)）；
+    # is_gray=None 表示旧数据/尚未同步，
     # True 表示蜜柑 updatedAt 为空（暂无资源），False 表示有资源。
     start_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     source_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

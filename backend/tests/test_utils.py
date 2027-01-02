@@ -1,6 +1,11 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
-from app.core.utils import beijing_to_utc, current_anime_season, parse_utc_datetime
+from app.core.utils import (
+    beijing_to_utc,
+    current_anime_season,
+    normalize_utc_second,
+    parse_utc_datetime,
+)
 
 
 def test_beijing_to_utc_naive_treated_as_beijing():
@@ -27,6 +32,16 @@ def test_parse_utc_datetime_naive_is_utc_without_double_conversion():
     converted = parse_utc_datetime("2026-12-21T20:09:00+08:00")
     assert converted == datetime(2026, 12, 21, 12, 9, 0, tzinfo=UTC)
     assert parse_utc_datetime(None) is None
+
+
+def test_normalize_utc_second_truncates_microseconds_and_normalizes_timezone():
+    assert normalize_utc_second(None) is None
+    assert normalize_utc_second(datetime(2027, 1, 1, 12, 10, 5, 987654)) == datetime(
+        2027, 1, 1, 12, 10, 5, tzinfo=UTC
+    )
+    assert normalize_utc_second(datetime(2027, 1, 1, 20, 10, 5, 123456, tzinfo=timezone(timedelta(hours=8)))) == datetime(
+        2027, 1, 1, 12, 10, 5, tzinfo=UTC
+    )
 
 
 def test_current_anime_season_by_month():

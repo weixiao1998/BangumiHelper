@@ -531,6 +531,55 @@ async def test_historical_season_batch_refresh_queues_all_changed_bangumi_withou
     assert "episode_backfill_next_page" not in payload
 
 
+@pytest.mark.asyncio
+async def test_updated_at_second_normalization_prevents_repeated_pending_after_mysql_datetime_roundtrip():
+    whole_second = datetime(2027, 1, 2, 10, 0, 0, tzinfo=UTC)
+    existing = Bangumi(
+        id=1,
+        name="秒级番剧",
+        keyword="100",
+        update_time="Mon",
+        status=0,
+        data_source="mikan",
+        # 模拟 MySQL DATETIME(0) 读出的 naive 整秒值；上游下次仍可能带微秒。
+        source_updated_at=whole_second.replace(tzinfo=None),
+        is_gray=False,
+        episode_sync_pending_at=None,
+    )
+    session = _FakeSession(bangumis=[existing], seasons=[])
+    source = _DummySource(
+        [
+            BangumiInfo(
+                name="秒级番剧",
+                keyword="100",
+                update_time="Mon",
+                data_source="mikan",
+                # 模拟上游带微秒、但 MySQL DATETIME(0) 已存成整秒后的下一次刷新。
+                source_updated_at=datetime(2027, 1, 2, 10, 0, 0, 999999, tzinfo=UTC),
+                is_gray=False,
+                seasons=[(2020, "冬")],
+            )
+        ]
+    )
+
+    await source.fetch_and_save_bangumi(session, year=2020, season="冬")
+    assert existing.source_updated_at == whole_second
+    assert existing.episode_sync_pending_at is None
+
+    # 同一秒内不同微秒不会每小时重复标 pending 或占满待同步预算。
+    source.infos[0].source_updated_at = datetime(2027, 1, 2, 10, 0, 0, 123456, tzinfo=UTC)
+    await source.fetch_and_save_bangumi(session, year=2020, season="冬")
+    assert existing.source_updated_at == whole_second
+    assert existing.episode_sync_pending_at is None
+
+    # 只有真正跨秒的新变化才写整秒 pending。
+    next_second = datetime(2027, 1, 2, 10, 0, 1, tzinfo=UTC)
+    source.infos[0].source_updated_at = datetime(2027, 1, 2, 10, 0, 1, 987654, tzinfo=UTC)
+    await source.fetch_and_save_bangumi(session, year=2020, season="冬")
+    assert existing.source_updated_at == next_second
+    assert existing.episode_sync_pending_at == next_second
+
+
 def test_legacy_bangumi_data_without_air_fields_is_not_gray_and_compatible():
     legacy = Bangumi(
         id=1,

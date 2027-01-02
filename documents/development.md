@@ -130,9 +130,19 @@ pnpm dev
   `updatedAt` 作为待办与“最新变化优先”排序键）；`updatedAt` 清空→撤销待同步并写回
   `source_updated_at=None`；不变→不重复标记（已有待同步标记也不会被误清）。所有字段来自 migration 016，
   仅内部调度用，不进入公开响应。管理员批量/历史季刷新即使产生大量待同步标记，也按预算排队消费。
+  `updatedAt` 链路在蜜柑解析（`_parse_bangumi_info`）、upsert 写入与 scheduler 比较/停更信号判断处
+  统一调用 `normalize_utc_second()` 截断到整秒：MySQL `DATETIME(0)` 存不下微秒，若直接比较
+  `.999999` 与整秒会让未变化番剧每小时重复标 pending 并占满预算，停更复查也会反复误判为更新。
 - **剧集定时刷新**（整轮严格串行并发 1，每部/每页后 2s 节流）：
+  - 会话与回滚隔离：发现/分类用一个短生命周期只读 session 并复制候选项普通值（不持有 ORM 对象）；
+    每个番剧的处理使用独立 AsyncSession 按 ID 重新加载 Bangumi+episodes+seasons。任一子项上游异常
+    触发 `rollback()` 只会 expire 该独立 session 的对象，下一次循环重新查询，不会在 try 外触发
+    `MissingGreenlet` 或让整轮中止。
   - 待同步项优先：每轮最多 10 部，按 `episode_sync_pending_at` 倒序，直接拉前 3 页（不再额外请求
-    详情信号）；成功后同一事务清空标记并推进 `last_episode_check_at`/自适应 CD，失败回滚且保留标记。
+    详情信号）；成功后用条件 `UPDATE bangumi SET episode_sync_pending_at=NULL, ... WHERE id=:id AND
+    episode_sync_pending_at=:读取旧值` 原子清理并推进 `last_episode_check_at`/自适应 CD/回填游标。
+    若抓取期间日历/手动刷新写入了更新的 T2，条件不命中（`rowcount=0`），保留新标记并仍提交本次
+    剧集 upsert，下一轮继续消费 T2；失败回滚且保留原标记。
   - 活跃兜底：当前季且已有 `source_updated_at` 信号的番剧，未变化时仅保留 24h 全量兜底（防止上游
     `updatedAt` 异常/缺失漏集）；没有 `updatedAt` 或非当前季的活跃番剧保留 1h–12h 自适应 CD，每轮
     另限 9 部，避免被待同步队列饿死。
@@ -150,6 +160,8 @@ pnpm dev
   四类预算互相独立，回填排在最后，不会阻塞当前季及时更新或待同步项。
 - 刷新过程中获取的 data source 一律在 `finally` 关闭，fetch/save 抛异常也不会泄漏连接；
   `refresh_episodes` 逐个关闭，单个 close 失败不影响其余 source。
+- 调度器真实 AsyncSession 行为（rollback expire 后后续队列继续、并发 pending 条件清理）由
+  `tests/test_scheduler_db.py` 使用 SQLite/aiosqlite（dev extra）覆盖；生产仍使用 MySQL。
 
 ## 搜索与按需入库
 

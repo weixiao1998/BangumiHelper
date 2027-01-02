@@ -1,15 +1,16 @@
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import async_session_maker
-from app.core.utils import current_anime_season, utc_now
+from app.core.utils import current_anime_season, normalize_utc_second, utc_now
 from app.models.models import Bangumi, Episode
 from app.services.data_sources import get_available_data_sources, get_data_source
 from app.services.data_sources.base import BangumiUpdateSignal, EpisodeInfo, EpisodePage
@@ -98,6 +99,21 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+def _as_utc_second(dt: datetime | None) -> datetime | None:
+    return normalize_utc_second(dt)
+
+
+@dataclass(frozen=True)
+class _EpisodeCandidate:
+    """从初始查询中复制的普通值，避免 rollback expire 后继续触碰 ORM 对象。"""
+
+    id: int
+    name: str
+    keyword: str
+    data_source: str
+    initial_backfill_next_page: int | None
+
+
 def _next_episode_interval(interval: int, added: int) -> int:
     """自适应退避：有新增缩短 CD，无新增拉长 CD（受上下限约束）。"""
     if added > 0:
@@ -146,7 +162,7 @@ def _active_refresh_interval(bangumi: Bangumi, current_year: int, current_season
     当前季已有 updatedAt 信号时，日历刷新会在变化时直接标记待同步；这里只保留 24h
     低频全量兜底。没有 updatedAt 或非当前季时沿用原自适应 CD（1h–12h）。
     """
-    has_current_season_signal = _as_utc(bangumi.source_updated_at) is not None and _is_current_anime_season(
+    has_current_season_signal = _as_utc_second(bangumi.source_updated_at) is not None and _is_current_anime_season(
         bangumi, current_year, current_season
     )
     if has_current_season_signal:
@@ -186,6 +202,42 @@ async def _fetch_latest_episodes(
     return episodes, last_page, reached_page
 
 
+def _plan_backfill(
+    bangumi_name: str,
+    *,
+    current_next_page: int | None,
+    current_capped_total: int | None,
+    episodes_before: int,
+    added: int,
+    last_page: EpisodePage | None,
+    reached_page: int | None = None,
+) -> tuple[int | None, int | None, bool]:
+    """计算回填状态更新（纯函数，供条件 UPDATE 与普通 ORM 提交共用）。"""
+    if last_page is None or current_next_page is not None or current_capped_total is not None:
+        return current_next_page, current_capped_total, False
+    effective_page = last_page.page if reached_page is None else reached_page
+    if effective_page < _EPISODE_REFRESH_MAX_PAGE or not last_page.has_more:
+        return current_next_page, current_capped_total, False
+
+    local_count = episodes_before + added
+    total = last_page.total if last_page.total > 0 else None
+    # 首次入库（原先没有任何本地剧集）或已知上游 total 仍大于本地覆盖数量时，才算明显不完整。
+    if episodes_before > 0 and (total is None or total <= local_count):
+        return current_next_page, current_capped_total, False
+
+    if total is not None and total > _EPISODE_BACKFILL_MAX_ITEMS:
+        logger.warning(
+            f"[Scheduler] 番剧 {bangumi_name} 上游剧集总数 {total} 超过回填上限 "
+            f"{_EPISODE_BACKFILL_MAX_ITEMS}，将仅补到第 {_EPISODE_BACKFILL_MAX_PAGE} 页后停止"
+        )
+    else:
+        logger.info(
+            f"[Scheduler] 番剧 {bangumi_name} 第 {_EPISODE_REFRESH_MAX_PAGE} 页仍有更多剧集，"
+            f"已排队历史回填（从第 {_EPISODE_BACKFILL_FIRST_PAGE} 页开始）"
+        )
+    return _EPISODE_BACKFILL_FIRST_PAGE, current_capped_total, True
+
+
 def _maybe_schedule_backfill(
     bangumi: Bangumi,
     *,
@@ -195,32 +247,35 @@ def _maybe_schedule_backfill(
     reached_page: int | None = None,
 ) -> bool:
     """最新同步第 3 页仍 has_more 且本地历史明显不完整时，建立低频回填游标。"""
-    if last_page is None or bangumi.episode_backfill_next_page is not None:
-        return False
-    if bangumi.episode_backfill_capped_total is not None:
-        return False
-    effective_page = last_page.page if reached_page is None else reached_page
-    if effective_page < _EPISODE_REFRESH_MAX_PAGE or not last_page.has_more:
-        return False
+    next_page, capped_total, scheduled = _plan_backfill(
+        bangumi.name,
+        current_next_page=bangumi.episode_backfill_next_page,
+        current_capped_total=bangumi.episode_backfill_capped_total,
+        episodes_before=episodes_before,
+        added=added,
+        last_page=last_page,
+        reached_page=reached_page,
+    )
+    bangumi.episode_backfill_next_page = next_page
+    bangumi.episode_backfill_capped_total = capped_total
+    return scheduled
 
-    local_count = episodes_before + added
-    total = last_page.total if last_page.total > 0 else None
-    # 首次入库（原先没有任何本地剧集）或已知上游 total 仍大于本地覆盖数量时，才算明显不完整。
-    if episodes_before > 0 and (total is None or total <= local_count):
-        return False
 
-    bangumi.episode_backfill_next_page = _EPISODE_BACKFILL_FIRST_PAGE
-    if total is not None and total > _EPISODE_BACKFILL_MAX_ITEMS:
-        logger.warning(
-            f"[Scheduler] 番剧 {bangumi.name} 上游剧集总数 {total} 超过回填上限 "
-            f"{_EPISODE_BACKFILL_MAX_ITEMS}，将仅补到第 {_EPISODE_BACKFILL_MAX_PAGE} 页后停止"
+async def _load_bangumi(session, bangumi_id: int) -> Bangumi | None:
+    """在独立 session 中按 ID 重新加载番剧及其关联，避免复用 rollback 已 expire 的对象。"""
+    result = await session.execute(
+        select(Bangumi)
+        .options(
+            selectinload(Bangumi.episodes),
+            selectinload(Bangumi.seasons),
         )
-    else:
-        logger.info(
-            f"[Scheduler] 番剧 {bangumi.name} 第 {_EPISODE_REFRESH_MAX_PAGE} 页仍有更多剧集，"
-            f"已排队历史回填（从第 {_EPISODE_BACKFILL_FIRST_PAGE} 页开始）"
-        )
-    return True
+        .where(Bangumi.id == bangumi_id)
+    )
+    # 兼容测试替身忽略 WHERE 的情况；真实数据库查询只会返回目标行。
+    for bangumi in result.scalars().all():
+        if bangumi.id == bangumi_id:
+            return bangumi
+    return None
 
 
 def _signal_indicates_update(
@@ -237,8 +292,8 @@ def _signal_indicates_update(
     if signal is None:
         return False
 
-    upstream = _as_utc(signal.updated_at)
-    local = _as_utc(bangumi.source_updated_at)
+    upstream = _as_utc_second(signal.updated_at)
+    local = _as_utc_second(bangumi.source_updated_at)
     if upstream is None and local is None:
         return False
     if upstream != local:
@@ -280,8 +335,10 @@ async def refresh_episodes(max_bangumi: int | None = None):
     backfilled_added = 0
     backfill_capped = 0
     try:
-        async with async_session_maker() as session:
-            result = await session.execute(
+        # 1) 短生命周期只读 session 完成发现与分类；关闭前把候选项复制成普通值。
+        # 后续每部番剧使用独立 session 重新加载，任一 rollback 只会 expire 自己的对象。
+        async with async_session_maker() as discovery_session:
+            result = await discovery_session.execute(
                 select(Bangumi).options(
                     selectinload(Bangumi.episodes),
                     selectinload(Bangumi.seasons),
@@ -291,36 +348,34 @@ async def refresh_episodes(max_bangumi: int | None = None):
             if max_bangumi is not None:
                 bangumi_list = bangumi_list[:max_bangumi]
 
-            # 回填候选只取本轮开始前已存在的游标，避免本轮刚排队的任务在同一轮立即开跑。
-            backfill_candidates = [
-                bangumi for bangumi in bangumi_list if bangumi.episode_backfill_next_page is not None
-            ]
-            backfill_candidates.sort(
-                key=lambda bangumi: (
-                    -(bangumi.episode_backfill_next_page or 0),
-                    bangumi.id or 0,
-                )
-            )
-            backfill_batch = backfill_candidates[:_EPISODE_BACKFILL_BATCH_SIZE]
-
-            # 1) 分类候选：待同步优先；其余活跃番剧按兜底 CD；停更番走 24h 轻量复查
-            pending_due: list[tuple[datetime, Bangumi]] = []
-            active_due: list[tuple[datetime, Bangumi]] = []
-            stale_due: list[tuple[datetime, Bangumi]] = []
+            backfill_candidates: list[_EpisodeCandidate] = []
+            pending_due: list[tuple[datetime, _EpisodeCandidate]] = []
+            active_due: list[tuple[datetime, _EpisodeCandidate]] = []
+            stale_due: list[tuple[datetime, _EpisodeCandidate]] = []
             for bangumi in bangumi_list:
-                pending_at = _as_utc(bangumi.episode_sync_pending_at)
+                if bangumi.id is None:
+                    continue
+                candidate = _EpisodeCandidate(
+                    id=bangumi.id,
+                    name=bangumi.name,
+                    keyword=bangumi.keyword,
+                    data_source=bangumi.data_source,
+                    initial_backfill_next_page=bangumi.episode_backfill_next_page,
+                )
+                if bangumi.episode_backfill_next_page is not None:
+                    backfill_candidates.append(candidate)
+
+                pending_at = _as_utc_second(bangumi.episode_sync_pending_at)
                 if pending_at is not None:
                     checked += 1
-                    pending_due.append((pending_at, bangumi))
+                    pending_due.append((pending_at, candidate))
                     continue
 
                 last_check = _as_utc(bangumi.last_episode_check_at)
                 recent_publish = _as_utc(
                     max((ep.publish_time for ep in bangumi.episodes if ep.publish_time), default=None)
                 )
-                is_stale = (
-                    recent_publish is not None and (now - recent_publish).days > _EPISODE_STALE_DAYS
-                )
+                is_stale = recent_publish is not None and (now - recent_publish).days > _EPISODE_STALE_DAYS
                 sort_key = last_check if last_check is not None else datetime(1970, 1, 1, tzinfo=UTC)
                 if is_stale:
                     if (
@@ -329,7 +384,7 @@ async def refresh_episodes(max_bangumi: int | None = None):
                     ):
                         continue
                     checked += 1
-                    stale_due.append((sort_key, bangumi))
+                    stale_due.append((sort_key, candidate))
                     continue
 
                 interval = _active_refresh_interval(bangumi, current_year, current_season)
@@ -337,74 +392,106 @@ async def refresh_episodes(max_bangumi: int | None = None):
                     continue
                 checked += 1
                 # 从未检查过的排最前（优先建立基线）
-                active_due.append((sort_key, bangumi))
+                active_due.append((sort_key, candidate))
 
-            # 2) 有界批次：待同步按最新变化倒序；活跃/停更按最久未刷优先
-            pending_due.sort(key=lambda x: (x[0], -(x[1].id or 0)), reverse=True)
-            pending_batch = pending_due[:_EPISODE_PENDING_BATCH_SIZE]
-            active_due.sort(key=lambda x: x[0])
-            stale_due.sort(key=lambda x: x[0])
-            active_batch = active_due[:_EPISODE_REFRESH_BATCH_SIZE]
-            stale_batch = stale_due[:_EPISODE_STALE_RECHECK_BATCH_SIZE]
+        # 2) 有界批次：待同步按最新变化倒序；活跃/停更按最久未刷优先。
+        # 回填候选只取本轮开始前已存在的游标，避免本轮刚排队的任务在同一轮立即开跑。
+        backfill_candidates.sort(
+            key=lambda candidate: (
+                -(candidate.initial_backfill_next_page or 0),
+                candidate.id,
+            )
+        )
+        backfill_batch = backfill_candidates[:_EPISODE_BACKFILL_BATCH_SIZE]
+        pending_due.sort(key=lambda item: (item[0], -item[1].id), reverse=True)
+        pending_batch = pending_due[:_EPISODE_PENDING_BATCH_SIZE]
+        active_due.sort(key=lambda item: item[0])
+        stale_due.sort(key=lambda item: item[0])
+        active_batch = active_due[:_EPISODE_REFRESH_BATCH_SIZE]
+        stale_batch = stale_due[:_EPISODE_STALE_RECHECK_BATCH_SIZE]
 
-            # 3) 待同步项：日历刷新已确认 updatedAt 变化，直接拉前 3 页，不再额外请求详情信号
-            for _, bangumi in pending_batch:
-                if bangumi.data_source not in get_available_data_sources():
-                    continue
-                interval = bangumi.episode_check_interval or _EPISODE_MIN_INTERVAL
-                pending_before = bangumi.episode_sync_pending_at
-                last_check_before = bangumi.last_episode_check_at
-                interval_before = bangumi.episode_check_interval
-                backfill_next_before = bangumi.episode_backfill_next_page
-                backfill_capped_before = bangumi.episode_backfill_capped_total
+        # 3) 待同步项：日历刷新已确认 updatedAt 变化，直接拉前 3 页，不再额外请求详情信号。
+        for _, candidate in pending_batch:
+            if candidate.data_source not in get_available_data_sources():
+                continue
+            async with async_session_maker() as session:
                 try:
-                    if bangumi.data_source not in sources:
-                        sources[bangumi.data_source] = await get_data_source(bangumi.data_source)
-                    source = sources[bangumi.data_source]
+                    bangumi = await _load_bangumi(session, candidate.id)
+                    if bangumi is None:
+                        continue
+                    pending_before = bangumi.episode_sync_pending_at
+                    if pending_before is None:
+                        # 发现后已被其他执行者消费：不重复抓取，也不覆盖当前状态。
+                        continue
+                    interval = bangumi.episode_check_interval or _EPISODE_MIN_INTERVAL
+                    if candidate.data_source not in sources:
+                        sources[candidate.data_source] = await get_data_source(candidate.data_source)
+                    source = sources[candidate.data_source]
 
                     episodes_before = len(bangumi.episodes)
                     episode_infos, last_page, reached_page = await _fetch_latest_episodes(source, bangumi.keyword)
                     added = _upsert_episodes(session, bangumi, episode_infos)
-                    _maybe_schedule_backfill(
-                        bangumi,
+                    next_page, capped_total, _ = _plan_backfill(
+                        bangumi.name,
+                        current_next_page=bangumi.episode_backfill_next_page,
+                        current_capped_total=bangumi.episode_backfill_capped_total,
                         episodes_before=episodes_before,
                         added=added,
                         last_page=last_page,
                         reached_page=reached_page,
                     )
 
-                    # 成功才清除待同步标记；同一事务内推进检查时间/自适应 CD/回填游标。
-                    bangumi.episode_sync_pending_at = None
-                    bangumi.last_episode_check_at = now
-                    bangumi.episode_check_interval = _next_episode_interval(interval, added)
+                    # 条件 UPDATE：WHERE pending 仍等于读取时的旧值才清空；若期间日历刷新
+                    # 写入了更新的 T2，rowcount=0 保持新标记，只提交本次剧集 upsert。
+                    values: dict[str, object] = {
+                        "episode_sync_pending_at": None,
+                        "last_episode_check_at": now,
+                        "episode_check_interval": _next_episode_interval(interval, added),
+                        "updated_at": now,
+                    }
+                    if next_page != bangumi.episode_backfill_next_page:
+                        values["episode_backfill_next_page"] = next_page
+                    if capped_total != bangumi.episode_backfill_capped_total:
+                        values["episode_backfill_capped_total"] = capped_total
+                    update_result = await session.execute(
+                        update(Bangumi)
+                        .where(
+                            Bangumi.id == bangumi.id,
+                            Bangumi.episode_sync_pending_at == pending_before,
+                        )
+                        .values(**values)
+                        .execution_options(synchronize_session=False)
+                    )
+                    rowcount = update_result.rowcount or 0
                     await session.commit()
-                    pending_refreshed += 1
                     refreshed += 1
                     added_total += added
+                    if rowcount > 0:
+                        pending_refreshed += 1
+                    else:
+                        logger.info(
+                            f"[Scheduler] Pending marker for {candidate.name} changed concurrently; "
+                            "kept newer pending state"
+                        )
                     await asyncio.sleep(_EPISODE_REFRESH_SLEEP_SECONDS)
                 except Exception as e:
-                    logger.error(f"[Scheduler] Failed to sync pending episodes for {bangumi.name}: {e}")
+                    logger.error(f"[Scheduler] Failed to sync pending episodes for {candidate.name}: {e}")
                     await session.rollback()
-                    bangumi.episode_sync_pending_at = pending_before
-                    bangumi.last_episode_check_at = last_check_before
-                    bangumi.episode_check_interval = interval_before
-                    bangumi.episode_backfill_next_page = backfill_next_before
-                    bangumi.episode_backfill_capped_total = backfill_capped_before
 
-            # 4) 活跃番剧兜底：正常拉取前 3 页剧集并幂等入库
-            for _, bangumi in active_batch:
-                # 已移除的数据源（历史遗留行）不再自动刷新，直接跳过，避免每次报错
-                if bangumi.data_source not in get_available_data_sources():
-                    continue
-                interval = bangumi.episode_check_interval or _EPISODE_MIN_INTERVAL
-                last_check_before = bangumi.last_episode_check_at
-                interval_before = bangumi.episode_check_interval
-                backfill_next_before = bangumi.episode_backfill_next_page
-                backfill_capped_before = bangumi.episode_backfill_capped_total
+        # 4) 活跃番剧兜底：正常拉取前 3 页剧集并幂等入库
+        for _, candidate in active_batch:
+            # 已移除的数据源（历史遗留行）不再自动刷新，直接跳过，避免每次报错
+            if candidate.data_source not in get_available_data_sources():
+                continue
+            async with async_session_maker() as session:
                 try:
-                    if bangumi.data_source not in sources:
-                        sources[bangumi.data_source] = await get_data_source(bangumi.data_source)
-                    source = sources[bangumi.data_source]
+                    bangumi = await _load_bangumi(session, candidate.id)
+                    if bangumi is None:
+                        continue
+                    interval = bangumi.episode_check_interval or _EPISODE_MIN_INTERVAL
+                    if candidate.data_source not in sources:
+                        sources[candidate.data_source] = await get_data_source(candidate.data_source)
+                    source = sources[candidate.data_source]
 
                     episodes_before = len(bangumi.episodes)
                     episode_infos, last_page, reached_page = await _fetch_latest_episodes(source, bangumi.keyword)
@@ -426,26 +513,22 @@ async def refresh_episodes(max_bangumi: int | None = None):
                     added_total += added
                     await asyncio.sleep(_EPISODE_REFRESH_SLEEP_SECONDS)
                 except Exception as e:
-                    logger.error(f"[Scheduler] Failed to refresh episodes for {bangumi.name}: {e}")
+                    logger.error(f"[Scheduler] Failed to refresh episodes for {candidate.name}: {e}")
                     await session.rollback()
-                    bangumi.last_episode_check_at = last_check_before
-                    bangumi.episode_check_interval = interval_before
-                    bangumi.episode_backfill_next_page = backfill_next_before
-                    bangumi.episode_backfill_capped_total = backfill_capped_before
 
-            # 5) 停更番：低频轻量复查，只有上游有变化或本地无剧集时才拉剧集
-            for _, bangumi in stale_batch:
-                if bangumi.data_source not in get_available_data_sources():
-                    continue
-                last_check = _as_utc(bangumi.last_episode_check_at)
-                last_check_before = bangumi.last_episode_check_at
-                interval_before = bangumi.episode_check_interval
-                backfill_next_before = bangumi.episode_backfill_next_page
-                backfill_capped_before = bangumi.episode_backfill_capped_total
+        # 5) 停更番：低频轻量复查，只有上游有变化或本地无剧集时才拉剧集
+        for _, candidate in stale_batch:
+            if candidate.data_source not in get_available_data_sources():
+                continue
+            async with async_session_maker() as session:
                 try:
-                    if bangumi.data_source not in sources:
-                        sources[bangumi.data_source] = await get_data_source(bangumi.data_source)
-                    source = sources[bangumi.data_source]
+                    bangumi = await _load_bangumi(session, candidate.id)
+                    if bangumi is None:
+                        continue
+                    last_check = _as_utc(bangumi.last_episode_check_at)
+                    if candidate.data_source not in sources:
+                        sources[candidate.data_source] = await get_data_source(candidate.data_source)
+                    source = sources[candidate.data_source]
 
                     signal = await source.fetch_bangumi_update_signal(bangumi.keyword)
                     needs_fetch = _signal_indicates_update(bangumi, signal, last_check)
@@ -463,7 +546,7 @@ async def refresh_episodes(max_bangumi: int | None = None):
                             reached_page=reached_page,
                         )
                         if signal is not None:
-                            bangumi.source_updated_at = _as_utc(signal.updated_at)
+                            bangumi.source_updated_at = _as_utc_second(signal.updated_at)
                         bangumi.last_episode_check_at = now
                         bangumi.episode_check_interval = _next_episode_interval(
                             _EPISODE_STALE_RECHECK_INTERVAL, added
@@ -480,39 +563,37 @@ async def refresh_episodes(max_bangumi: int | None = None):
                     stale_rechecked += 1
                     await asyncio.sleep(_EPISODE_REFRESH_SLEEP_SECONDS)
                 except Exception as e:
-                    logger.error(f"[Scheduler] Failed to recheck stale episodes for {bangumi.name}: {e}")
+                    logger.error(f"[Scheduler] Failed to recheck stale episodes for {candidate.name}: {e}")
                     await session.rollback()
-                    bangumi.last_episode_check_at = last_check_before
-                    bangumi.episode_check_interval = interval_before
-                    bangumi.episode_backfill_next_page = backfill_next_before
-                    bangumi.episode_backfill_capped_total = backfill_capped_before
 
-            # 6) 低优先级历史回填：独立预算、严格串行、每轮每部最多推进 1 页
-            pages_attempted = 0
-            for bangumi in backfill_batch:
-                if pages_attempted >= _EPISODE_BACKFILL_PAGE_BUDGET:
-                    break
-                if bangumi.data_source not in get_available_data_sources():
-                    continue
-                page_number = bangumi.episode_backfill_next_page
-                if page_number is None:
-                    continue
-                if page_number < 1 or page_number > _EPISODE_BACKFILL_MAX_PAGE:
-                    bangumi.episode_backfill_next_page = None
-                    await session.commit()
-                    continue
-
-                backfill_next_before = page_number
-                backfill_capped_before = bangumi.episode_backfill_capped_total
+        # 6) 低优先级历史回填：独立预算、严格串行、每轮每部最多推进 1 页
+        pages_attempted = 0
+        for candidate in backfill_batch:
+            if pages_attempted >= _EPISODE_BACKFILL_PAGE_BUDGET:
+                break
+            if candidate.data_source not in get_available_data_sources():
+                continue
+            async with async_session_maker() as session:
                 try:
-                    if bangumi.data_source not in sources:
-                        sources[bangumi.data_source] = await get_data_source(bangumi.data_source)
-                    source = sources[bangumi.data_source]
+                    bangumi = await _load_bangumi(session, candidate.id)
+                    if bangumi is None:
+                        continue
+                    page_number = bangumi.episode_backfill_next_page
+                    if page_number is None:
+                        continue
+                    if page_number < 1 or page_number > _EPISODE_BACKFILL_MAX_PAGE:
+                        bangumi.episode_backfill_next_page = None
+                        await session.commit()
+                        continue
+
+                    if candidate.data_source not in sources:
+                        sources[candidate.data_source] = await get_data_source(candidate.data_source)
+                    source = sources[candidate.data_source]
                     page_fetcher = getattr(source, "fetch_episode_page", None)
                     if not callable(page_fetcher):
                         logger.warning(
-                            f"[Scheduler] Data source {bangumi.data_source} has no fetch_episode_page; "
-                            f"skip historical backfill for {bangumi.name}"
+                            f"[Scheduler] Data source {candidate.data_source} has no fetch_episode_page; "
+                            f"skip historical backfill for {candidate.name}"
                         )
                         continue
 
@@ -521,6 +602,7 @@ async def refresh_episodes(max_bangumi: int | None = None):
                     added = _upsert_episodes(session, bangumi, page_info.items)
                     page_size = page_info.page_size or 100
                     total = page_info.total
+                    capped_changed = False
 
                     if page_number >= _EPISODE_BACKFILL_MAX_PAGE:
                         bangumi.episode_backfill_next_page = None
@@ -532,7 +614,7 @@ async def refresh_episodes(max_bangumi: int | None = None):
                             )
                             if bangumi.episode_backfill_capped_total is None:
                                 bangumi.episode_backfill_capped_total = capped_total
-                                backfill_capped += 1
+                                capped_changed = True
                             logger.warning(
                                 f"[Scheduler] 番剧 {bangumi.name} 历史回填达到 {_EPISODE_BACKFILL_MAX_PAGE} 页上限"
                                 f"（约 {_EPISODE_BACKFILL_MAX_ITEMS} 条），上游 total={total}，已停止"
@@ -547,7 +629,7 @@ async def refresh_episodes(max_bangumi: int | None = None):
                         if total > _EPISODE_BACKFILL_MAX_ITEMS:
                             if bangumi.episode_backfill_capped_total is None:
                                 bangumi.episode_backfill_capped_total = total
-                                backfill_capped += 1
+                                capped_changed = True
                             logger.warning(
                                 f"[Scheduler] 番剧 {bangumi.name} 上游 total={total} 超过回填上限 "
                                 f"{_EPISODE_BACKFILL_MAX_ITEMS}，已在第 {page_number} 页停止"
@@ -560,14 +642,14 @@ async def refresh_episodes(max_bangumi: int | None = None):
                         bangumi.episode_backfill_next_page = page_number + 1
 
                     await session.commit()
+                    if capped_changed:
+                        backfill_capped += 1
                     backfilled_pages += 1
                     backfilled_added += added
                     await asyncio.sleep(_EPISODE_REFRESH_SLEEP_SECONDS)
                 except Exception as e:
-                    logger.error(f"[Scheduler] Failed to backfill episodes for {bangumi.name}: {e}")
+                    logger.error(f"[Scheduler] Failed to backfill episodes for {candidate.name}: {e}")
                     await session.rollback()
-                    bangumi.episode_backfill_next_page = backfill_next_before
-                    bangumi.episode_backfill_capped_total = backfill_capped_before
     finally:
         for source in sources.values():
             try:

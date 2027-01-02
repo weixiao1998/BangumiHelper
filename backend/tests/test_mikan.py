@@ -292,6 +292,33 @@ async def test_update_signal_uses_detail_updated_at_without_fetching_episode_lis
 
 
 @pytest.mark.asyncio
+async def test_updated_at_with_microseconds_is_normalized_to_mysql_datetime_second():
+    source = _make_source()
+    payload = {
+        "items": [
+            _calendar_item(
+                4129,
+                updatedAt="2027-01-01T12:10:00.999999",
+            )
+        ],
+        "page": 1,
+        "pageSize": 100,
+        "total": 1,
+        "hasMore": False,
+    }
+    source._get_json = AsyncMock(return_value=payload)
+
+    result = await source.fetch_bangumi_calendar(2027, "冬")
+
+    assert result[0].source_updated_at == datetime(2027, 1, 1, 12, 10, 0, tzinfo=UTC)
+    detail = _calendar_item(4129, updatedAt="2027-01-01T12:10:00.123456")
+    source._get_json = AsyncMock(return_value=detail)
+    signal = await source.fetch_bangumi_update_signal("4129")
+    assert signal is not None
+    assert signal.updated_at == datetime(2027, 1, 1, 12, 10, 0, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
 async def test_single_bangumi_404_returns_none():
     source = _make_source()
     source._session = _FakeSession(_FakeResponse(status=404, body="not found"))

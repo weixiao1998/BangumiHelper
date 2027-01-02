@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy.sql.dml import Update
 
 from app.core import scheduler
 from app.models.models import Bangumi, BangumiSeason, Episode
@@ -20,8 +21,9 @@ def _season(year: int = 2027, season: str = "冬") -> BangumiSeason:
 
 
 class _FakeResult:
-    def __init__(self, rows):
+    def __init__(self, rows, *, rowcount: int = 0):
         self._rows = rows
+        self.rowcount = rowcount
 
     def scalars(self):
         return self
@@ -37,9 +39,37 @@ class _FakeSession:
         self.commits = 0
         self.rollbacks = 0
         self.commit_error = commit_error
+        self._update_rollback: list[tuple[Bangumi, dict[str, object]]] | None = None
 
-    async def execute(self, _stmt):
+    async def execute(self, stmt):
+        if isinstance(stmt, Update):
+            return self._apply_update(stmt)
         return _FakeResult(self.bangumis)
+
+    def _apply_update(self, stmt: Update) -> _FakeResult:
+        values = {
+            column.name: getattr(bind, "value", bind)
+            for column, bind in stmt._values.items()
+        }
+        criteria = [
+            (criterion.left.name, getattr(criterion.right, "value", criterion.right))
+            for criterion in stmt._where_criteria
+        ]
+        matched = [
+            bangumi
+            for bangumi in self.bangumis
+            if all(getattr(bangumi, name) == value for name, value in criteria)
+        ]
+        self._update_rollback = [
+            (bangumi, {name: getattr(bangumi, name) for name in values})
+            for bangumi in matched
+        ]
+        for bangumi in matched:
+            for name, value in values.items():
+                if name == "updated_at" and value is None:
+                    continue
+                setattr(bangumi, name, value)
+        return _FakeResult([], rowcount=len(matched))
 
     def add(self, obj):
         self.added.append(obj)
@@ -56,9 +86,15 @@ class _FakeSession:
                 if bangumi.id == obj.bangumi_id and all(ep.title != obj.title for ep in bangumi.episodes):
                     bangumi.episodes.append(obj)
                     break
+        self._update_rollback = None
 
     async def rollback(self):
         self.rollbacks += 1
+        if self._update_rollback is not None:
+            for bangumi, previous in self._update_rollback:
+                for name, value in previous.items():
+                    setattr(bangumi, name, value)
+            self._update_rollback = None
 
 
 class _FakeSessionMaker:
@@ -325,6 +361,28 @@ async def test_stale_bangumi_with_new_upstream_update_fetches_and_dedupes_episod
     assert added.episode_number == 2
     assert added.magnet_url == "magnet:?xt=urn:btih:2"
     assert bangumi.source_updated_at == NEW_UPDATE
+    assert bangumi.last_episode_check_at == NOW
+    assert session.commits == 1
+    assert session.rollbacks == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_signal_microseconds_within_same_second_is_not_misjudged_as_update(monkeypatch):
+    bangumi = _bangumi(
+        episodes=[_episode("[A] 番剧 01")],
+        last_episode_check_at=NOW - timedelta(days=2),
+    )
+    session = _FakeSession([bangumi])
+    source = _FakeSource(
+        signal=BangumiUpdateSignal(updated_at=OLD_UPDATE + timedelta(microseconds=999999))
+    )
+    _setup(monkeypatch, session, source)
+
+    await scheduler.refresh_episodes()
+
+    # 本地 OLD_UPDATE 是 MySQL DATETIME(0) 的整秒值；同一秒内的微秒不应反复误判为变化。
+    assert source.signal_calls == ["100"]
+    assert source.episode_calls == []
     assert bangumi.last_episode_check_at == NOW
     assert session.commits == 1
     assert session.rollbacks == 0

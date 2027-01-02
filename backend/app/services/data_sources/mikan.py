@@ -3,7 +3,7 @@ from urllib.parse import quote, urljoin
 
 import aiohttp
 
-from app.core.utils import parse_utc_datetime
+from app.core.utils import normalize_utc_second, parse_utc_datetime
 from app.services.data_sources.base import (
     BangumiInfo,
     BaseDataSource,
@@ -229,7 +229,8 @@ class MikanDataSource(BaseDataSource):
 
         cover_value = item.get("coverUrl") or item.get("cover")
         cover = urljoin(f"{self.base_url}/", str(cover_value)) if cover_value else None
-        updated_at = parse_utc_datetime(item.get("updatedAt"))
+        # updatedAt 用于 MySQL DATETIME(0) 的 source_updated_at / pending 比较，统一秒级归一化。
+        updated_at = normalize_utc_second(parse_utc_datetime(item.get("updatedAt")))
         start_date = parse_utc_datetime(item.get("startDate"))
 
         return BangumiInfo(

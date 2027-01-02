@@ -32,6 +32,19 @@ def parse_utc_datetime(value: str | datetime | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
+def normalize_utc_second(value: datetime | None) -> datetime | None:
+    """归一化为 UTC aware 且丢弃微秒的整秒时间。
+
+    MySQL 既有 ``DATETIME(0)`` 列（``source_updated_at`` / ``episode_sync_pending_at``）
+    存不下微秒；若上游 ``updatedAt`` 带微秒，直接比较会在每次刷新时误判为变化并重复标记
+    待同步。因此 updatedAt 链路统一在解析、写入和比较时截断到整秒。
+    """
+    if value is None:
+        return None
+    utc_value = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return utc_value.replace(microsecond=0)
+
+
 def current_anime_season(now: datetime | None = None) -> tuple[int, str]:
     """根据北京时间推算正在播放的季度，返回 (year, 春/夏/秋/冬)。
 
