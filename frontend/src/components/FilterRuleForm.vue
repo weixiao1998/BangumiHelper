@@ -53,7 +53,7 @@
     </el-select>
   </el-form-item>
 
-  <el-form-item label="集数范围">
+  <el-form-item label="集数范围" data-field="episode-range" :error="episodeError || undefined">
     <div class="episode-range">
       <el-input-number v-model="form.min_episode" :min="0" :max="9999" placeholder="最小" controls-position="right" />
       <span>—</span>
@@ -94,6 +94,7 @@ const form = defineModel<FilterFormData>({ required: true })
 
 defineProps<{
   subtitleGroupOptions?: string[]
+  episodeError?: string
 }>()
 
 const languageOptions = LANGUAGE_OPTION_VALUES
