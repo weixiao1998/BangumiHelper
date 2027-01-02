@@ -1144,7 +1144,38 @@ onBeforeUnmount(() => {
 
 @media (min-width: 1280px) {
   .calendar-page .card-grid {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .calendar-card__body {
+    padding: 8px 8px 9px;
+  }
+
+  .calendar-card__meta {
+    gap: 3px;
+  }
+
+  .calendar-card__subscribed,
+  .calendar-card__gray-state {
+    padding: 1px 4px;
+  }
+}
+
+@media (min-width: 1920px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 2200px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 2560px) {
+  .calendar-page .card-grid {
+    grid-template-columns: repeat(9, minmax(0, 1fr));
   }
 }
 
